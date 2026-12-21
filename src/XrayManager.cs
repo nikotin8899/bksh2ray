@@ -900,6 +900,7 @@ namespace bksh2ray
                 var psi = new ProcessStartInfo
                 {
                     FileName = exe,
+                    Arguments = $"--wait-pid {Environment.ProcessId}",
                     UseShellExecute = true,
                     Verb = "runas",
                     WorkingDirectory = _appDir

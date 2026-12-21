@@ -1,9 +1,14 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
@@ -18,175 +23,23 @@ namespace bksh2ray
         private readonly XrayManager _xrayMgr;
         private readonly UpdateManager _updateMgr;
 
-        private readonly WebView2 _webView;
-        private readonly NotifyIcon _trayIcon;
-        private readonly System.Collections.Concurrent.ConcurrentQueue<string> _logQueue = new();
-        private readonly System.Windows.Forms.Timer _logFlushTimer;
+        private WebView2? _webView;
+        private CoreWebView2Environment? _webViewEnv;
+        private string? _activeUserDataFolder;
+        private Panel? _errorFallbackPanel;
+
+        private readonly SemaphoreSlim _webViewInitLock = new(1, 1);
+        private volatile bool _isWebViewReady = false;
+        private volatile bool _isShuttingDown = false;
         private bool _reallyQuit = false;
+        private int _resourcesCleanedUp = 0;
 
-        public MainForm()
-        {
-            _appDir = AppDomain.CurrentDomain.BaseDirectory;
-            _configMgr = new ConfigManager(_appDir);
-            _xrayMgr = new XrayManager(_appDir);
-            _updateMgr = new UpdateManager(_appDir, _xrayMgr, _configMgr);
+        private readonly NotifyIcon _trayIcon;
+        private readonly ConcurrentQueue<string> _logQueue = new();
+        private readonly System.Windows.Forms.Timer _logFlushTimer;
+        private readonly CancellationTokenSource _activateListenerCts = new();
 
-            // Window properties
-            Text = "bksh2ray";
-            Width = 1020;
-            Height = 750;
-            MinimumSize = new Size(800, 600);
-            StartPosition = FormStartPosition.CenterScreen;
-            WindowState = FormWindowState.Normal;
-
-            // Load chicken shish application icon
-            var appIcon = CreateAppIcon(_appDir);
-            Icon = appIcon;
-
-            // Tray icon setup
-            var trayMenu = new ContextMenuStrip();
-            var itemShow = new ToolStripMenuItem("Показать bksh2ray", null, (s, e) => RestoreFromTray()) { Font = new Font(Font, FontStyle.Bold) };
-            var itemQuit = new ToolStripMenuItem("Выход", null, (s, e) => ExitApplication());
-            trayMenu.Items.Add(itemShow);
-            trayMenu.Items.Add(new ToolStripSeparator());
-            trayMenu.Items.Add(itemQuit);
-
-            _trayIcon = new NotifyIcon
-            {
-                Icon = appIcon,
-                Text = "bksh2ray",
-                Visible = true,
-                ContextMenuStrip = trayMenu
-            };
-            _trayIcon.MouseClick += (s, e) =>
-            {
-                if (e.Button == MouseButtons.Left)
-                    RestoreFromTray();
-            };
-
-            // WebView2 control
-            _webView = new WebView2
-            {
-                Dock = DockStyle.Fill
-            };
-            Controls.Add(_webView);
-
-            // Event handlers
-            _xrayMgr.LogReceived += (line) =>
-            {
-                var clean = StripAnsi(line);
-                if (!string.IsNullOrWhiteSpace(clean))
-                    _logQueue.Enqueue(clean);
-            };
-
-            _logFlushTimer = new System.Windows.Forms.Timer { Interval = 40 };
-            _logFlushTimer.Tick += (s, e) =>
-            {
-                if (!IsHandleCreated || IsDisposed || _webView.CoreWebView2 == null) return;
-                var batch = new List<string>();
-                while (_logQueue.TryDequeue(out var logLine) && batch.Count < 200)
-                {
-                    batch.Add(logLine);
-                }
-                if (batch.Count > 0)
-                {
-                    var json = JsonSerializer.Serialize(batch);
-                    _webView.CoreWebView2?.ExecuteScriptAsync($"window.addLogs && window.addLogs({json});");
-                }
-            };
-            _logFlushTimer.Start();
-
-            long lastTotalTraffic = 0;
-            DateTime lastTrafficSave = DateTime.UtcNow;
-
-            _xrayMgr.SpeedUpdated += (downBps, upBps, currDown, currUp) =>
-            {
-                if (IsHandleCreated && !IsDisposed)
-                {
-                    BeginInvoke(() =>
-                    {
-                        var cfg = _configMgr.Config;
-                        long currentSession = currDown + currUp;
-                        if (cfg.ActiveServerIndex >= 0 && cfg.ActiveServerIndex < cfg.Servers.Count)
-                        {
-                            var srv = cfg.Servers[cfg.ActiveServerIndex];
-                            long delta = currentSession - lastTotalTraffic;
-                            if (delta > 0)
-                            {
-                                srv.TotalBytes += delta;
-                                lastTotalTraffic = currentSession;
-                                if ((DateTime.UtcNow - lastTrafficSave).TotalSeconds >= 10)
-                                {
-                                    lastTrafficSave = DateTime.UtcNow;
-                                    _configMgr.Save();
-                                }
-                            }
-                        }
-                        _webView.CoreWebView2?.ExecuteScriptAsync($"window.updateSpeed && window.updateSpeed({downBps.ToString(System.Globalization.CultureInfo.InvariantCulture)}, {upBps.ToString(System.Globalization.CultureInfo.InvariantCulture)}, {currDown}, {currUp});");
-                    });
-                }
-            };
-
-            _xrayMgr.StateChanged += () =>
-            {
-                if (IsHandleCreated && !IsDisposed)
-                {
-                    BeginInvoke(() =>
-                    {
-                        if (!_xrayMgr.IsRunning)
-                        {
-                            lastTotalTraffic = 0;
-                            _configMgr.Save();
-                        }
-                        _webView.CoreWebView2?.ExecuteScriptAsync("window.updateConnectionState && window.updateConnectionState();");
-                    });
-                }
-            };
-
-            _updateMgr.ProgressChanged += (comp, pct, text) =>
-            {
-                if (IsHandleCreated && !IsDisposed)
-                {
-                    BeginInvoke(() =>
-                    {
-                        var compJson = JsonSerializer.Serialize(comp);
-                        var textJson = JsonSerializer.Serialize(text);
-                        _webView.CoreWebView2?.ExecuteScriptAsync($"window.onUpdateProgress && window.onUpdateProgress({compJson}, {pct}, {textJson});");
-                    });
-                }
-            };
-
-            Load += OnFormLoadAsync;
-            FormClosing += OnFormClosing;
-        }
-
-        private async void OnFormLoadAsync(object? sender, EventArgs e)
-        {
-            try
-            {
-                if (_webView != null)
-                {
-                    _webView.Bounds = ClientRectangle;
-                }
-                await Task.Run(XrayManager.KillOrphanProcesses);
-                var env = await CoreWebView2Environment.CreateAsync(userDataFolder: Path.Combine(_appDir, "cache"));
-                if (_webView != null)
-                {
-                    await _webView.EnsureCoreWebView2Async(env);
-                    _webView.Bounds = ClientRectangle;
-                }
-
-                if (_webView?.CoreWebView2 != null)
-                {
-                    // Disable default context menu & status bar
-                    _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
-                    _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
-
-                    // Hook WebMessageReceived for native bridge
-                    _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
-
-                    // Inject transparent PyWebView API bridge
-                    await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(@"
+        private const string BridgeInitScript = @"
                     const pendingCalls = new Map();
                     let callId = 0;
 
@@ -231,33 +84,673 @@ namespace bksh2ray
                     };
 
                     window.dispatchEvent(new CustomEvent('pywebviewready'));
-                ");
+                ";
 
-                // Navigate to UI HTML file
-                var uiHtml = Path.Combine(_appDir, "ui", "index.html");
-                _webView.CoreWebView2.NavigationCompleted += (s, args) =>
+        public MainForm(EventWaitHandle? activateEvent = null)
+        {
+            _appDir = AppDomain.CurrentDomain.BaseDirectory;
+            _configMgr = new ConfigManager(_appDir);
+            _xrayMgr = new XrayManager(_appDir);
+            _updateMgr = new UpdateManager(_appDir, _xrayMgr, _configMgr);
+
+            // Window properties
+            Text = "bksh2ray";
+            Width = 1020;
+            Height = 750;
+            MinimumSize = new Size(800, 600);
+            StartPosition = FormStartPosition.CenterScreen;
+            WindowState = FormWindowState.Normal;
+            BackColor = Color.FromArgb(248, 250, 252);
+
+            var appIcon = CreateAppIcon(_appDir);
+            Icon = appIcon;
+
+            // Tray icon setup
+            var trayMenu = new ContextMenuStrip();
+            var itemShow = new ToolStripMenuItem("Показать bksh2ray", null, (s, e) => RestoreFromTray()) { Font = new Font(Font, FontStyle.Bold) };
+            var itemQuit = new ToolStripMenuItem("Выход", null, (s, e) => ExitApplication());
+            trayMenu.Items.Add(itemShow);
+            trayMenu.Items.Add(new ToolStripSeparator());
+            trayMenu.Items.Add(itemQuit);
+
+            _trayIcon = new NotifyIcon
+            {
+                Icon = appIcon,
+                Text = "bksh2ray",
+                Visible = true,
+                ContextMenuStrip = trayMenu
+            };
+            _trayIcon.MouseClick += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left)
+                    RestoreFromTray();
+            };
+
+            // Event handlers
+            _xrayMgr.LogReceived += (line) =>
+            {
+                var clean = StripAnsi(line);
+                if (!string.IsNullOrWhiteSpace(clean))
+                    _logQueue.Enqueue(clean);
+            };
+
+            // Started only once WebView2 is ready
+            _logFlushTimer = new System.Windows.Forms.Timer { Interval = 40 };
+            _logFlushTimer.Tick += OnLogFlushTimerTick;
+
+            long lastTotalTraffic = 0;
+            DateTime lastTrafficSave = DateTime.UtcNow;
+
+            _xrayMgr.SpeedUpdated += (downBps, upBps, currDown, currUp) =>
+            {
+                RunOnUiThreadSafe(() =>
                 {
-                    _webView.CoreWebView2.ExecuteScriptAsync("window.startApp && window.startApp();");
-                };
+                    var cfg = _configMgr.Config;
+                    long currentSession = currDown + currUp;
+                    if (cfg.ActiveServerIndex >= 0 && cfg.ActiveServerIndex < cfg.Servers.Count)
+                    {
+                        var srv = cfg.Servers[cfg.ActiveServerIndex];
+                        long delta = currentSession - lastTotalTraffic;
+                        if (delta > 0)
+                        {
+                            srv.TotalBytes += delta;
+                            lastTotalTraffic = currentSession;
+                            if ((DateTime.UtcNow - lastTrafficSave).TotalSeconds >= 10)
+                            {
+                                lastTrafficSave = DateTime.UtcNow;
+                                _configMgr.Save();
+                            }
+                        }
+                    }
 
-                    if (File.Exists(uiHtml))
+                    SafeExecuteScript($"window.updateSpeed && window.updateSpeed({downBps.ToString(CultureInfo.InvariantCulture)}, {upBps.ToString(CultureInfo.InvariantCulture)}, {currDown}, {currUp});");
+                });
+            };
+
+            _xrayMgr.StateChanged += () =>
+            {
+                RunOnUiThreadSafe(() =>
+                {
+                    if (!_xrayMgr.IsRunning)
                     {
-                        _webView.CoreWebView2.Navigate(new Uri(uiHtml).AbsoluteUri);
+                        lastTotalTraffic = 0;
+                        _configMgr.Save();
                     }
-                    else
+                    SafeExecuteScript("window.updateConnectionState && window.updateConnectionState();");
+                });
+            };
+
+            _updateMgr.ProgressChanged += (comp, pct, text) =>
+            {
+                RunOnUiThreadSafe(() =>
+                {
+                    var compJson = JsonSerializer.Serialize(comp);
+                    var textJson = JsonSerializer.Serialize(text);
+                    SafeExecuteScript($"window.onUpdateProgress && window.onUpdateProgress({compJson}, {pct}, {textJson});");
+                });
+            };
+
+            if (activateEvent != null)
+            {
+                StartSecondInstanceActivationListener(activateEvent, _activateListenerCts.Token);
+            }
+
+            Load += OnFormLoadAsync;
+            FormClosing += OnFormClosing;
+        }
+
+        private void StartSecondInstanceActivationListener(EventWaitHandle activateEvent, CancellationToken token)
+        {
+            Task.Run(() =>
+            {
+                var handles = new WaitHandle[] { activateEvent, token.WaitHandle };
+                while (!token.IsCancellationRequested)
+                {
+                    try
                     {
-                        _webView.CoreWebView2.NavigateToString("<h1>Ошибка: ui/index.html не найден</h1>");
+                        int idx = WaitHandle.WaitAny(handles);
+                        if (idx == 0 && !token.IsCancellationRequested)
+                        {
+                            RunOnUiThreadSafe(RestoreFromTray);
+                        }
+                        else
+                        {
+                            break;
+                        }
                     }
+                    catch
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+
+        private void RunOnUiThreadSafe(Action action)
+        {
+            if (_isShuttingDown || IsDisposed || Disposing || !IsHandleCreated)
+                return;
+
+            try
+            {
+                if (InvokeRequired)
+                {
+                    BeginInvoke(() =>
+                    {
+                        if (!_isShuttingDown && !IsDisposed && !Disposing)
+                        {
+                            try { action(); }
+                            catch (Exception ex) { AppLogger.Warn("[UI] Action exception", ex); }
+                        }
+                    });
+                }
+                else
+                {
+                    action();
+                }
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        private void OnLogFlushTimerTick(object? sender, EventArgs e)
+        {
+            if (_isShuttingDown || !_isWebViewReady || !IsHandleCreated || IsDisposed || Disposing || _webView?.CoreWebView2 == null)
+                return;
+
+            var batch = new List<string>();
+            while (_logQueue.TryDequeue(out var logLine) && batch.Count < 200)
+            {
+                batch.Add(logLine);
+            }
+
+            if (batch.Count > 0)
+            {
+                var json = JsonSerializer.Serialize(batch);
+                SafeExecuteScript($"window.addLogs && window.addLogs({json});");
+            }
+        }
+
+        private void SafeExecuteScript(string script)
+        {
+            if (_isShuttingDown || !_isWebViewReady || IsDisposed || Disposing || !IsHandleCreated)
+                return;
+
+            if (InvokeRequired)
+            {
+                RunOnUiThreadSafe(() => SafeExecuteScript(script));
+                return;
+            }
+
+            _ = SafeExecuteScriptCoreAsync(script);
+        }
+
+        private async Task SafeExecuteScriptCoreAsync(string script)
+        {
+            try
+            {
+                var core = _webView?.CoreWebView2;
+                if (core == null || _isShuttingDown || !_isWebViewReady)
+                    return;
+
+                await core.ExecuteScriptAsync(script);
+            }
+            catch (COMException comEx)
+            {
+                AppLogger.Warn($"[WebView2] ExecuteScriptAsync COM error (0x{comEx.HResult:X8})", comEx);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("[WebView2] ExecuteScriptAsync failed", ex);
+            }
+        }
+
+        private void SafePostWebMessageAsJson(string json)
+        {
+            if (_isShuttingDown || !_isWebViewReady || IsDisposed || Disposing || !IsHandleCreated)
+                return;
+
+            if (InvokeRequired)
+            {
+                RunOnUiThreadSafe(() => SafePostWebMessageAsJson(json));
+                return;
+            }
+
+            try
+            {
+                _webView?.CoreWebView2?.PostWebMessageAsJson(json);
+            }
+            catch (COMException comEx)
+            {
+                AppLogger.Warn($"[WebView2] PostWebMessageAsJson COM error (0x{comEx.HResult:X8})", comEx);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        private async void OnFormLoadAsync(object? sender, EventArgs e)
+        {
+            WebViewEnvironmentHelper.CleanLegacyRootWebViewFolderInBackground(_appDir);
+            await Task.Run(XrayManager.KillOrphanProcesses);
+            await InitializeWebViewWithRetryAsync();
+        }
+
+        private async Task InitializeWebViewWithRetryAsync()
+        {
+            if (_isShuttingDown || IsDisposed || Disposing)
+                return;
+
+            if (InvokeRequired)
+            {
+                var tcs = new TaskCompletionSource();
+                BeginInvoke(async () =>
+                {
+                    try
+                    {
+                        await InitializeWebViewWithRetryAsync();
+                        tcs.TrySetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        tcs.TrySetException(ex);
+                    }
+                });
+                await tcs.Task;
+                return;
+            }
+
+            await _webViewInitLock.WaitAsync();
+            try
+            {
+                if (_isShuttingDown || IsDisposed || Disposing || _isWebViewReady)
+                    return;
+
+                HideInitializationErrorPanel();
+
+                const int maxAttempts = 4;
+                string primaryUdf = WebViewEnvironmentHelper.GetPrimaryUserDataFolder(_appDir);
+                Exception? lastException = null;
+
+                for (int attempt = 1; attempt <= maxAttempts; attempt++)
+                {
+                    if (_isShuttingDown || IsDisposed || Disposing)
+                        return;
+
+                    string targetUdf = primaryUdf;
+
+                    try
+                    {
+                        if (attempt == 1)
+                        {
+                            await WebViewEnvironmentHelper.PrepareUserDataFolderAsync(primaryUdf, aggressiveKill: false);
+                        }
+                        else if (attempt == 2)
+                        {
+                            await WebViewEnvironmentHelper.PrepareUserDataFolderAsync(primaryUdf, aggressiveKill: true);
+                        }
+                        else if (attempt == 3)
+                        {
+                            bool resetOk = await WebViewEnvironmentHelper.TryResetUserDataFolderAsync(primaryUdf);
+                            if (!resetOk)
+                            {
+                                targetUdf = WebViewEnvironmentHelper.GetSessionFallbackUserDataFolder();
+                            }
+                        }
+                        else
+                        {
+                            targetUdf = WebViewEnvironmentHelper.GetSessionFallbackUserDataFolder();
+                        }
+
+                        if (_isShuttingDown || IsDisposed || Disposing)
+                            return;
+
+                        Directory.CreateDirectory(targetUdf);
+
+                        // Always create a clean WebView2 control instance before EnsureCoreWebView2Async
+                        DestroyWebViewControl();
+                        var webView = CreateWebViewControl();
+
+                        // Reuse CoreWebView2Environment only when valid for the same UserDataFolder
+                        if (_webViewEnv == null || !string.Equals(_activeUserDataFolder, targetUdf, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var envOptions = new CoreWebView2EnvironmentOptions
+                            {
+                                AreBrowserExtensionsEnabled = false
+                            };
+                            _webViewEnv = await CoreWebView2Environment.CreateAsync(
+                                browserExecutableFolder: null,
+                                userDataFolder: targetUdf,
+                                options: envOptions);
+                            _activeUserDataFolder = targetUdf;
+                        }
+
+                        if (_isShuttingDown || IsDisposed || Disposing)
+                            return;
+
+                        await webView.EnsureCoreWebView2Async(_webViewEnv);
+
+                        if (webView.CoreWebView2 == null)
+                            throw new InvalidOperationException("CoreWebView2 не был создан после EnsureCoreWebView2Async.");
+
+                        webView.Bounds = ClientRectangle;
+                        webView.Size = ClientSize;
+
+                        // Configure WebView2 settings & events on STA UI thread
+                        webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+                        webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
+
+                        webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
+                        webView.CoreWebView2.NavigationCompleted += OnWebViewNavigationCompleted;
+                        webView.CoreWebView2.ProcessFailed += OnWebViewProcessFailed;
+
+                        await webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(BridgeInitScript);
+
+                        var uiHtml = Path.Combine(_appDir, "ui", "index.html");
+                        if (File.Exists(uiHtml))
+                        {
+                            webView.CoreWebView2.Navigate(new Uri(uiHtml).AbsoluteUri);
+                        }
+                        else
+                        {
+                            webView.CoreWebView2.NavigateToString("<h1>Ошибка: ui/index.html не найден</h1>");
+                        }
+
+                        _isWebViewReady = true;
+                        _logFlushTimer.Start();
+
+                        AppLogger.Info($"[WebView2] Initialized on attempt {attempt}/{maxAttempts} (UDF='{targetUdf}', BrowserVersion='{_webViewEnv.BrowserVersionString}').");
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastException = ex;
+                        _isWebViewReady = false;
+                        _logFlushTimer.Stop();
+
+                        // Invalidate disconnected COM environment proxy and dispose failed control
+                        _webViewEnv = null;
+                        _activeUserDataFolder = null;
+                        DestroyWebViewControl();
+
+                        AppLogger.Error(
+                            $"[WebView2] Initialization attempt {attempt}/{maxAttempts} failed (HResult=0x{ex.HResult:X8}, UDF='{targetUdf}', Runtime='{WebViewEnvironmentHelper.GetAvailableRuntimeVersionSafe()}')",
+                            ex);
+
+                        if (attempt < maxAttempts && !_isShuttingDown && !IsDisposed && !Disposing)
+                        {
+                            int delayMs = 350 * attempt;
+                            await Task.Delay(delayMs);
+                        }
+                    }
+                }
+
+                if (!_isShuttingDown && !IsDisposed && !Disposing && lastException != null)
+                {
+                    ShowInitializationErrorPanel(lastException);
+                }
+            }
+            finally
+            {
+                _webViewInitLock.Release();
+            }
+        }
+
+        private WebView2 CreateWebViewControl()
+        {
+            var webView = new WebView2
+            {
+                Dock = DockStyle.Fill,
+                DefaultBackgroundColor = Color.FromArgb(248, 250, 252),
+                Bounds = ClientRectangle,
+                Size = ClientSize
+            };
+            Controls.Add(webView);
+            webView.BringToFront();
+            if (IsHandleCreated && !webView.IsHandleCreated)
+            {
+                webView.CreateControl();
+            }
+            _webView = webView;
+            return webView;
+        }
+
+        private void DestroyWebViewControl()
+        {
+            var wv = _webView;
+            _webView = null;
+            _isWebViewReady = false;
+
+            if (wv == null)
+                return;
+
+            try
+            {
+                if (wv.CoreWebView2 != null)
+                {
+                    try { wv.CoreWebView2.WebMessageReceived -= OnWebMessageReceived; } catch { }
+                    try { wv.CoreWebView2.NavigationCompleted -= OnWebViewNavigationCompleted; } catch { }
+                    try { wv.CoreWebView2.ProcessFailed -= OnWebViewProcessFailed; } catch { }
+                }
+            }
+            catch
+            {
+                // CoreWebView2 COM proxy may already be disconnected (0x80010108)
+            }
+
+            try
+            {
+                if (!IsDisposed && Controls.Contains(wv))
+                {
+                    Controls.Remove(wv);
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (!wv.IsDisposed)
+                {
+                    wv.Dispose();
                 }
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Ошибка инициализации WebView2: {ex.Message}", "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                AppLogger.Warn("[WebView2] Exception during WebView2.Dispose()", ex);
+            }
+        }
+
+        private void OnWebViewNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (!_isShuttingDown && _isWebViewReady)
+            {
+                SafeExecuteScript("window.startApp && window.startApp();");
+            }
+        }
+
+        private async void OnWebViewProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+        {
+            if (_isShuttingDown || _reallyQuit || IsDisposed || Disposing)
+                return;
+
+            AppLogger.Error($"[WebView2] ProcessFailed: Kind={e.ProcessFailedKind}, Reason={e.Reason}, ExitCode={e.ExitCode}");
+
+            if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+            {
+                _isWebViewReady = false;
+                _logFlushTimer.Stop();
+                _webViewEnv = null;
+                _activeUserDataFolder = null;
+
+                await Task.Delay(300);
+                if (!_isShuttingDown && !_reallyQuit && !IsDisposed)
+                {
+                    AppLogger.Info("[WebView2] Recovering after BrowserProcessExited...");
+                    await InitializeWebViewWithRetryAsync();
+                }
+            }
+            else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited ||
+                     e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+            {
+                try
+                {
+                    _webView?.CoreWebView2?.Reload();
+                }
+                catch
+                {
+                    _isWebViewReady = false;
+                    _webViewEnv = null;
+                    await InitializeWebViewWithRetryAsync();
+                }
+            }
+        }
+
+        private void ShowInitializationErrorPanel(Exception ex)
+        {
+            HideInitializationErrorPanel();
+
+            var outer = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.FromArgb(248, 250, 252),
+                Padding = new Padding(40)
+            };
+
+            var card = new Panel
+            {
+                Width = 620,
+                Height = 340,
+                BackColor = Color.White,
+                Padding = new Padding(28)
+            };
+            card.Paint += (s, pe) =>
+            {
+                using var pen = new Pen(Color.FromArgb(226, 232, 240), 1);
+                pe.Graphics.DrawRectangle(pen, 0, 0, card.Width - 1, card.Height - 1);
+            };
+
+            void CenterCard()
+            {
+                card.Left = Math.Max(20, (outer.ClientSize.Width - card.Width) / 2);
+                card.Top = Math.Max(20, (outer.ClientSize.Height - card.Height) / 2);
+            }
+            outer.Resize += (s, e) => CenterCard();
+
+            var titleLabel = new Label
+            {
+                Text = "Не удалось инициализировать интерфейс WebView2",
+                Font = new Font("Segoe UI Semibold", 13.5f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(15, 23, 42),
+                AutoSize = false,
+                Left = 28,
+                Top = 24,
+                Width = 564,
+                Height = 32
+            };
+
+            string runtimeVer = WebViewEnvironmentHelper.GetAvailableRuntimeVersionSafe();
+            var descLabel = new Label
+            {
+                Text = $"После нескольких автоматических попыток восстановления компонент Microsoft Edge WebView2 не смог запуститься.\n\n" +
+                       $"Код ошибки: 0x{ex.HResult:X8} ({ex.GetType().Name})\n" +
+                       $"Сообщение: {ex.Message}\n" +
+                       $"WebView2 Runtime: {runtimeVer}\n" +
+                       $"Подробный журнал: {AppLogger.LogPath}",
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(71, 85, 105),
+                AutoSize = false,
+                Left = 28,
+                Top = 66,
+                Width = 564,
+                Height = 190
+            };
+
+            var btnRetry = new Button
+            {
+                Text = "Повторить попытку",
+                Font = new Font("Segoe UI Semibold", 9.5f, FontStyle.Bold),
+                BackColor = Color.FromArgb(37, 99, 235),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat,
+                Left = 28,
+                Top = 272,
+                Width = 190,
+                Height = 40,
+                Cursor = Cursors.Hand
+            };
+            btnRetry.FlatAppearance.BorderSize = 0;
+            btnRetry.Click += async (s, e) =>
+            {
+                btnRetry.Enabled = false;
+                btnRetry.Text = "Инициализация...";
+                await InitializeWebViewWithRetryAsync();
+            };
+
+            var btnOpenLog = new Button
+            {
+                Text = "Открыть app.log",
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
+                BackColor = Color.FromArgb(241, 245, 249),
+                ForeColor = Color.FromArgb(15, 23, 42),
+                FlatStyle = FlatStyle.Flat,
+                Left = 232,
+                Top = 272,
+                Width = 165,
+                Height = 40,
+                Cursor = Cursors.Hand
+            };
+            btnOpenLog.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            btnOpenLog.Click += (s, e) =>
+            {
+                try
+                {
+                    if (File.Exists(AppLogger.LogPath))
+                    {
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = "notepad.exe",
+                            Arguments = $"\"{AppLogger.LogPath}\"",
+                            UseShellExecute = true
+                        });
+                    }
+                }
+                catch { }
+            };
+
+            card.Controls.Add(titleLabel);
+            card.Controls.Add(descLabel);
+            card.Controls.Add(btnRetry);
+            card.Controls.Add(btnOpenLog);
+            outer.Controls.Add(card);
+            Controls.Add(outer);
+            CenterCard();
+            outer.BringToFront();
+
+            _errorFallbackPanel = outer;
+        }
+
+        private void HideInitializationErrorPanel()
+        {
+            var panel = _errorFallbackPanel;
+            _errorFallbackPanel = null;
+            if (panel != null)
+            {
+                try
+                {
+                    if (Controls.Contains(panel))
+                        Controls.Remove(panel);
+                    panel.Dispose();
+                }
+                catch { }
             }
         }
 
         private async void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
+            if (_isShuttingDown || IsDisposed || Disposing)
+                return;
+
             try
             {
                 using var doc = JsonDocument.Parse(e.WebMessageAsJson);
@@ -275,7 +768,8 @@ namespace bksh2ray
                         break;
 
                     case "get_status":
-                        result = new { 
+                        result = new
+                        {
                             is_running = _xrayMgr.IsRunning,
                             mode = _configMgr.Config.Mode ?? "proxy",
                             current_mode = _xrayMgr.CurrentMode
@@ -413,15 +907,14 @@ namespace bksh2ray
                         try
                         {
                             await Task.Run(() => _xrayMgr.Start(_configMgr.Config));
-                            _webView.CoreWebView2?.ExecuteScriptAsync($"window.updateActivePorts && window.updateActivePorts({_xrayMgr.HttpPort}, {_xrayMgr.SocksPort});");
+                            SafeExecuteScript($"window.updateActivePorts && window.updateActivePorts({_xrayMgr.HttpPort}, {_xrayMgr.SocksPort});");
                             result = new { success = true };
                         }
                         catch (Exception ex)
                         {
-                            // Automatic forced retry on error as requested by user
                             try
                             {
-                                Console.WriteLine($"[MainForm] Start failed ({ex.Message}), performing automatic forced retry...");
+                                AppLogger.Warn($"[MainForm] Start failed ({ex.Message}), performing automatic forced retry...");
                                 await Task.Delay(250);
                                 await Task.Run(() =>
                                 {
@@ -429,7 +922,7 @@ namespace bksh2ray
                                     Thread.Sleep(200);
                                     _xrayMgr.Start(_configMgr.Config);
                                 });
-                                _webView.CoreWebView2?.ExecuteScriptAsync($"window.updateActivePorts && window.updateActivePorts({_xrayMgr.HttpPort}, {_xrayMgr.SocksPort});");
+                                SafeExecuteScript($"window.updateActivePorts && window.updateActivePorts({_xrayMgr.HttpPort}, {_xrayMgr.SocksPort});");
                                 result = new { success = true };
                             }
                             catch (Exception retryEx)
@@ -534,7 +1027,7 @@ namespace bksh2ray
                         break;
 
                     case "restart_app":
-                        RestartApplication();
+                        BeginInvoke(RestartApplication);
                         result = new { success = true };
                         break;
 
@@ -543,25 +1036,41 @@ namespace bksh2ray
                         break;
                 }
 
-                var reply = JsonSerializer.Serialize(new { id, result, error });
-                _webView.CoreWebView2?.PostWebMessageAsJson(reply);
+                if (!_isShuttingDown && _isWebViewReady)
+                {
+                    var reply = JsonSerializer.Serialize(new { id, result, error });
+                    SafePostWebMessageAsJson(reply);
+                }
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Bridge] Error processing message: {ex.Message}");
+                AppLogger.Warn("[Bridge] Error processing web message", ex);
             }
         }
 
-        private void RestartApplication()
+        private void ShutdownResources()
         {
-            _reallyQuit = true;
+            if (Interlocked.Exchange(ref _resourcesCleanedUp, 1) == 1)
+                return;
+
+            _isShuttingDown = true;
+            _isWebViewReady = false;
+
+            try { _activateListenerCts.Cancel(); } catch { }
+
             try
             {
-                if (_trayIcon != null)
-                {
-                    _trayIcon.Visible = false;
-                    _trayIcon.Dispose();
-                }
+                _logFlushTimer.Stop();
+                _logFlushTimer.Dispose();
+            }
+            catch { }
+
+            // Dispose WebView2 on STA UI thread so CoreWebView2Controller closes cleanly and unlocks UserDataFolder
+            try
+            {
+                DestroyWebViewControl();
+                _webViewEnv = null;
+                _activeUserDataFolder = null;
             }
             catch { }
 
@@ -571,65 +1080,102 @@ namespace bksh2ray
             }
             catch { }
 
-            var currentExe = Process.GetCurrentProcess().MainModule?.FileName ?? Path.Combine(_appDir, "bksh2ray.exe");
+            try
+            {
+                if (_trayIcon != null)
+                {
+                    _trayIcon.Visible = false;
+                    _trayIcon.Dispose();
+                }
+            }
+            catch { }
+        }
+
+        private void RestartApplication()
+        {
+            _reallyQuit = true;
+            int currentPid = Environment.ProcessId;
+            var currentExe = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName ?? Path.Combine(_appDir, "bksh2ray.exe");
+
+            AppLogger.Info($"[MainForm] Restarting application (old PID={currentPid})...");
+
+            // Cleanly dispose WebView2 & proxy BEFORE spawning new instance so UserDataFolder lock is released
+            ShutdownResources();
+
             try
             {
                 Process.Start(new ProcessStartInfo
                 {
                     FileName = currentExe,
+                    Arguments = $"--wait-pid {currentPid}",
                     WorkingDirectory = _appDir,
                     UseShellExecute = true
                 });
             }
             catch (Exception ex)
             {
+                AppLogger.Error("[MainForm] Failed to launch restarted instance", ex);
                 MessageBox.Show($"Ошибка перезапуска: {ex.Message}", "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
-            Environment.Exit(0);
-            Process.GetCurrentProcess().Kill();
+            ScheduleExitWatchdog();
+            Close();
+            Application.Exit();
         }
 
         private void RestoreFromTray()
         {
+            if (_isShuttingDown || IsDisposed)
+                return;
+
             Show();
             WindowState = FormWindowState.Normal;
             Activate();
+            BringToFront();
         }
 
         private void ExitApplication()
         {
             _reallyQuit = true;
-            try { _logFlushTimer?.Stop(); _logFlushTimer?.Dispose(); } catch { }
-            try { _xrayMgr.Stop(); } catch { }
-            try
-            {
-                if (_trayIcon != null)
-                {
-                    _trayIcon.Visible = false;
-                    _trayIcon.Dispose();
-                }
-            }
-            catch { }
+            AppLogger.Info("[MainForm] Exiting application by user request.");
+            ShutdownResources();
+            ScheduleExitWatchdog();
             Close();
             Application.Exit();
-            Environment.Exit(0);
-            Process.GetCurrentProcess().Kill();
+        }
+
+        private static void ScheduleExitWatchdog()
+        {
+            Task.Run(async () =>
+            {
+                await Task.Delay(1500);
+                Environment.Exit(0);
+            });
         }
 
         private void OnFormClosing(object? sender, FormClosingEventArgs e)
         {
-            if (!_reallyQuit)
+            if (!_reallyQuit && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
-                Hide(); // Silent minimize - completely silent, without any notification
+                Hide();
+                return;
             }
-            else
+
+            _reallyQuit = true;
+            ShutdownResources();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
             {
-                _xrayMgr.Stop();
-                _trayIcon.Visible = false;
+                ShutdownResources();
+                try { _activateListenerCts.Dispose(); } catch { }
+                try { _webViewInitLock.Dispose(); } catch { }
             }
+            base.Dispose(disposing);
         }
 
         protected override void OnShown(EventArgs e)
@@ -647,7 +1193,7 @@ namespace bksh2ray
             }
             catch { }
 
-            if (_webView != null)
+            if (_webView != null && !_webView.IsDisposed)
             {
                 _webView.Bounds = ClientRectangle;
                 _webView.Size = ClientSize;
@@ -658,7 +1204,7 @@ namespace bksh2ray
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            if (_webView != null)
+            if (_webView != null && !_webView.IsDisposed)
             {
                 _webView.Bounds = ClientRectangle;
                 _webView.Size = ClientSize;
@@ -687,8 +1233,8 @@ namespace bksh2ray
             return SystemIcons.Application;
         }
 
-        private static readonly System.Text.RegularExpressions.Regex AnsiRegex =
-            new(@"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])", System.Text.RegularExpressions.RegexOptions.Compiled);
+        private static readonly Regex AnsiRegex =
+            new(@"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])", RegexOptions.Compiled);
 
         public static string StripAnsi(string text)
         {
