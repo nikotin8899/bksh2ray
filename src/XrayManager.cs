@@ -211,7 +211,10 @@ namespace bksh2ray
 
             var sec = string.IsNullOrEmpty(vless.Security) ? "none" : vless.Security;
             int antiDpiLevel = Math.Clamp(vless.AntiDpiLevel, 0, MaxAntiDpiLevel);
-            string effectiveFp = string.IsNullOrEmpty(vless.Fp) ? "chrome" : vless.Fp;
+            // Level 3 uses compact Safari uTLS ClientHello (without huge PQ MLKEM768 key share >1400 bytes)
+            string effectiveFp = antiDpiLevel == 3
+                ? "safari"
+                : (string.IsNullOrEmpty(vless.Fp) ? "chrome" : vless.Fp);
             if (sec == "reality")
             {
                 streamSettings["security"] = "reality";
@@ -239,33 +242,29 @@ namespace bksh2ray
                 };
             }
 
-            // Anti-DPI: route VLESS socket through local freedom outbound that fragments the TLS ClientHello
+            // Anti-DPI: native Xray 26 streamSettings.finalmask.tcp fragmentation (no deprecated freedom fragment warning)
             Dictionary<string, object>? fragmentOutbound = null;
             if (antiDpiLevel > 0)
             {
-                var frag = antiDpiLevel switch
+                var fragSettings = antiDpiLevel switch
                 {
                     1 => new Dictionary<string, object> { ["packets"] = "tlshello", ["length"] = "100-200", ["interval"] = "10-20" },
                     2 => new Dictionary<string, object> { ["packets"] = "tlshello", ["length"] = "10-30", ["interval"] = "10-20" },
-                    _ => new Dictionary<string, object> { ["packets"] = "tlshello", ["length"] = "3-8", ["interval"] = "5-15" }
+                    _ => new Dictionary<string, object> { ["packets"] = "tlshello", ["length"] = "10-30", ["interval"] = "10-20" }
                 };
-                fragmentOutbound = new Dictionary<string, object>
+                streamSettings["finalmask"] = new Dictionary<string, object>
                 {
-                    ["protocol"] = "freedom",
-                    ["tag"] = "fragment",
-                    ["settings"] = new Dictionary<string, object>
+                    ["tcp"] = new[]
                     {
-                        ["domainStrategy"] = "AsIs",
-                        ["fragment"] = frag
-                    },
-                    ["streamSettings"] = new Dictionary<string, object>
-                    {
-                        ["sockopt"] = new Dictionary<string, object> { ["tcpNoDelay"] = true }
+                        new Dictionary<string, object>
+                        {
+                            ["type"] = "fragment",
+                            ["settings"] = fragSettings
+                        }
                     }
                 };
                 streamSettings["sockopt"] = new Dictionary<string, object>
                 {
-                    ["dialerProxy"] = "fragment",
                     ["tcpNoDelay"] = true
                 };
             }
@@ -1320,7 +1319,13 @@ namespace bksh2ray
                     int lvl = (originalLevel + step) % (MaxAntiDpiLevel + 1);
                     srv.AntiDpiLevel = lvl;
 
-                    string desc = lvl == 0 ? "обычный режим" : $"фрагментация TLS, уровень {lvl}";
+                    string desc = lvl switch
+                    {
+                        0 => "обычный режим",
+                        1 => "finalmask фрагментация 100-200 байт",
+                        2 => "finalmask фрагментация 10-30 байт",
+                        _ => "компактный ClientHello (Safari) + фрагментация 10-30 байт"
+                    };
                     EmitLog($"[Анти-DPI] Пробую: {desc}...");
 
                     if (!RestartSeamless(cfg))
@@ -1341,19 +1346,88 @@ namespace bksh2ray
                     }
                 }
 
-                // Nothing helped: return to the original level and explain
+                // Nothing helped: return to the original level and run direct TLS/SNI block diagnostics
                 srv.AntiDpiLevel = originalLevel;
                 if (RestartSeamless(cfg))
                     StateChanged?.Invoke();
                 _lastProbeUtc = DateTime.UtcNow;
 
-                EmitLog("[Связь] Не удалось получить ответ от сервера ни в одном режиме. TCP-порт открыт, но провайдер обрывает соединение Reality " +
-                        "(вероятно, блокировка IP хостинга или SNI). Попробуйте другой сервер/порт, либо смените SNI (dest) в 3x-ui на популярный сайт, доступный у этого провайдера.");
+                string diagIp = !string.IsNullOrEmpty(_activeResolvedServerIp) ? _activeResolvedServerIp : srv.Server;
+                await DiagnoseDirectServerBlockAsync(diagIp, srv.ServerPort, srv.Sni).ConfigureAwait(false);
                 AppLogger.Warn($"[Connectivity] All anti-DPI levels failed for {srv.Server}");
             }
             finally
             {
                 Interlocked.Exchange(ref _connectivityHealingInProgress, 0);
+            }
+        }
+
+        private async Task DiagnoseDirectServerBlockAsync(string ipOrHost, int port, string? serverSni)
+        {
+            if (string.IsNullOrWhiteSpace(ipOrHost) || port <= 0)
+                return;
+
+            string sni = string.IsNullOrWhiteSpace(serverSni) ? ipOrHost : serverSni.Trim();
+            var sniProbe = await ProbeDirectTlsHandshakeAsync(ipOrHost, port, sni).ConfigureAwait(false);
+            var neutralProbe = await ProbeDirectTlsHandshakeAsync(ipOrHost, port, "ya.ru").ConfigureAwait(false);
+
+            EmitLog($"[Диагностика] Прямой TLS к {ipOrHost}:{port} с SNI «{sni}» → {sniProbe.Summary}");
+            EmitLog($"[Диагностика] Прямой TLS к {ipOrHost}:{port} с SNI «ya.ru» → {neutralProbe.Summary}");
+
+            if (!sniProbe.GotServerTlsReply && neutralProbe.GotServerTlsReply)
+            {
+                EmitLog($"[Диагностика] ВЫВОД: Провайдер блокирует конкретно SNI «{sni}». Смените SNI (dest) на сервере 3x-ui (например на другой доступный сайт).");
+            }
+            else if (!sniProbe.GotServerTlsReply && !neutralProbe.GotServerTlsReply)
+            {
+                EmitLog($"[Диагностика] ВЫВОД: Провайдер (ТСПУ) режет сам TLS-трафик до IP {ipOrHost}:{port} (даже при смене SNI). " +
+                        "Клиентскими настройками TCP:443 это не обойти — нужен другой сервер/IP, релей в РФ или транспорт XHTTP/CDN.");
+            }
+            else
+            {
+                EmitLog($"[Диагностика] ВЫВОД: TLS до {ipOrHost}:{port} проходит без блокировки провайдером, но VLESS Reality не авторизовался. " +
+                        "Проверьте системное время на ПК (разница с сервером должна быть < 2 мин) и параметры pbk/sid/uuid.");
+            }
+        }
+
+        private static async Task<(bool GotServerTlsReply, string Summary)> ProbeDirectTlsHandshakeAsync(string hostOrIp, int port, string sni)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(3500);
+                using var tcp = new TcpClient(AddressFamily.InterNetwork);
+                var sw = Stopwatch.StartNew();
+                if (IPAddress.TryParse(hostOrIp, out var ip))
+                    await tcp.ConnectAsync(ip, port, cts.Token).ConfigureAwait(false);
+                else
+                    await tcp.ConnectAsync(hostOrIp, port, cts.Token).ConfigureAwait(false);
+
+                using var ssl = new System.Net.Security.SslStream(tcp.GetStream(), false, (sender, cert, chain, errors) => true);
+                await ssl.AuthenticateAsClientAsync(new System.Net.Security.SslClientAuthenticationOptions
+                {
+                    TargetHost = sni,
+                    EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls12 | System.Security.Authentication.SslProtocols.Tls13
+                }, cts.Token).ConfigureAwait(false);
+
+                string subj = ssl.RemoteCertificate?.Subject ?? "cert";
+                return (true, $"ответ получен за {sw.ElapsedMilliseconds} мс ({subj})");
+            }
+            catch (OperationCanceledException)
+            {
+                return (false, "ТАЙМАУТ после ClientHello (тихий сброс ТСПУ/DPI)");
+            }
+            catch (IOException ioEx) when (ioEx.InnerException is SocketException sockEx)
+            {
+                return (false, $"разрыв соединения ({sockEx.SocketErrorCode} — вероятный RST от DPI)");
+            }
+            catch (System.Security.Authentication.AuthenticationException authEx)
+            {
+                // TLS alert from server means packets actually reached the server and came back!
+                return (true, $"TLS-ответ от сервера ({authEx.Message})");
+            }
+            catch (Exception ex)
+            {
+                return (false, $"ошибка ({ex.GetType().Name}: {ex.Message})");
             }
         }
 
@@ -1945,22 +2019,6 @@ namespace bksh2ray
                                         currDown += val;
                                     else if (name.Contains("outbound>>>proxy>>>traffic>>>uplink"))
                                         currUp += val;
-                                }
-
-                                if (currDown == 0 && currUp == 0)
-                                {
-                                    foreach (var item in statArr.EnumerateArray())
-                                    {
-                                        var name = item.GetProperty("name").GetString() ?? "";
-                                        long val = 0;
-                                        if (item.TryGetProperty("value", out var valProp))
-                                            val = valProp.GetInt64();
-
-                                        if (name.Contains("traffic>>>downlink") && !name.Contains("api"))
-                                            currDown += val;
-                                        else if (name.Contains("traffic>>>uplink") && !name.Contains("api"))
-                                            currUp += val;
-                                    }
                                 }
 
                                 TrackTrafficForWatchdog(currDown, currUp, now);
