@@ -176,8 +176,17 @@ namespace bksh2ray
                         lastTotalTraffic = 0;
                         _configMgr.Save();
                     }
+                    else
+                    {
+                        SafeExecuteScript($"window.updateActivePorts && window.updateActivePorts({_xrayMgr.HttpPort}, {_xrayMgr.SocksPort});");
+                    }
                     SafeExecuteScript("window.updateConnectionState && window.updateConnectionState();");
                 });
+            };
+
+            _xrayMgr.ConfigChanged += () =>
+            {
+                try { _configMgr.Save(); } catch { }
             };
 
             _updateMgr.ProgressChanged += (comp, pct, text) =>

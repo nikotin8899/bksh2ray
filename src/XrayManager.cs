@@ -31,6 +31,22 @@ namespace bksh2ray
         private string _currentTunInterface = "singbox_tun_0";
         private readonly object _startStopLock = new();
 
+        // Active runtime DNS failover state
+        private AppConfig? _lastActiveConfig;
+        private string _activeResolvedServerIp = "";
+        private List<string> _activeResolvedServerAllIps = new();
+        private volatile bool _isRecoveringDns = false;
+        private volatile bool _manualStopRequested = false;
+        private int _dnsHealingInProgress = 0;
+
+        private readonly object _dnsLogMonitorLock = new();
+        private readonly Queue<DateTime> _recentDnsFailureTimes = new();
+        private readonly HashSet<int> _recentlyFailedProfiles = new();
+        private DateTime _lastStartOrSwitchUtc = DateTime.MinValue;
+        private const int DnsFailureWindowSeconds = 20;
+        private const int DnsFailureThreshold = 3;
+        private const int DnsSwitchCooldownSeconds = 14;
+
         private static readonly System.Text.RegularExpressions.Regex AnsiRegex =
             new(@"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])", System.Text.RegularExpressions.RegexOptions.Compiled);
 
@@ -40,7 +56,7 @@ namespace bksh2ray
             return AnsiRegex.Replace(text, "");
         }
 
-        public bool IsRunning => _process != null && !_process.HasExited;
+        public bool IsRunning => (_process != null && !_process.HasExited) || _isRecoveringDns;
         public string CurrentMode { get; private set; } = "proxy";
         public int SocksPort { get; private set; } = 10808;
         public int HttpPort { get; private set; } = 10809;
@@ -49,6 +65,7 @@ namespace bksh2ray
         public event Action<string>? LogReceived;
         public event Action<double, double, long, long>? SpeedUpdated;
         public event Action? StateChanged;
+        public event Action? ConfigChanged;
 
         public XrayManager(string appDir)
         {
@@ -65,7 +82,7 @@ namespace bksh2ray
             var activeListeners = new HashSet<int>();
             try
             {
-                var endpoints = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+                var endpoints = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
                 foreach (var ep in endpoints)
                 {
                     activeListeners.Add(ep.Port);
@@ -94,18 +111,80 @@ namespace bksh2ray
             return startPort + maxTries;
         }
 
+        private void PrepareServerEndpointAndDnsProfile(AppConfig config)
+        {
+            if (config.ActiveServerIndex < 0 || config.ActiveServerIndex >= config.Servers.Count)
+                return;
+
+            var vless = config.Servers[config.ActiveServerIndex];
+            var host = (vless.Server ?? "").Trim();
+            _activeResolvedServerIp = "";
+            _activeResolvedServerAllIps = new List<string>();
+
+            if (string.IsNullOrEmpty(host))
+                return;
+
+            var res = DnsFailoverManager.ResolveServerEndpointAsync(vless, timeoutMs: 2800).GetAwaiter().GetResult();
+            if (!string.IsNullOrEmpty(res.PrimaryIp))
+            {
+                _activeResolvedServerIp = res.PrimaryIp;
+                _activeResolvedServerAllIps = res.AllIps.Count > 0 ? res.AllIps : new List<string> { res.PrimaryIp };
+
+                bool configDirty = false;
+                if (!IPAddress.TryParse(host, out _))
+                {
+                    string reachInfo = res.TcpPortReachable
+                        ? $"порт {vless.ServerPort} доступен"
+                        : $"порт {vless.ServerPort} не ответил на предпроверку, пробуем туннель";
+                    EmitLog($"[DNS] Сервер {host} → {res.PrimaryIp} ({res.ResolverSource}, {reachInfo})");
+
+                    if (res.TcpPortReachable && !string.Equals(vless.LastResolvedIp, res.PrimaryIp, StringComparison.OrdinalIgnoreCase))
+                    {
+                        vless.LastResolvedIp = res.PrimaryIp;
+                        configDirty = true;
+                    }
+                }
+
+                // If plain UDP/TCP/OS DNS failed in this network while encrypted DoH/DoT worked,
+                // proactively switch away from port-53 profiles to a DoH HTTPS-443 profile
+                var currentProfile = DnsFailoverManager.GetProfile(config.DnsProfileIndex);
+                if (res.PlainDnsFailed && !currentProfile.IsDohOnly)
+                {
+                    var dohProfile = DnsFailoverManager.GetProfile(1); // Google + Yandex DoH 443
+                    config.DnsProfileIndex = dohProfile.Index;
+                    configDirty = true;
+                    EmitLog($"[DNS-Автозащита] Обычный DNS (порт 53) в этой сети недоступен — включён профиль «{dohProfile.Name}».");
+                }
+
+                if (configDirty)
+                {
+                    try { ConfigChanged?.Invoke(); } catch { }
+                }
+            }
+            else if (!IPAddress.TryParse(host, out _))
+            {
+                EmitLog($"[DNS-Предупреждение] Не удалось заранее разрешить {host} ни через DoH, ни через DNS. Передаём домен напрямую в Xray...");
+            }
+        }
+
         public void GenerateConfig(AppConfig config, bool isTunMode = false)
         {
             if (config.ActiveServerIndex < 0 || config.ActiveServerIndex >= config.Servers.Count)
                 throw new InvalidOperationException("Сервер не выбран");
 
             var vless = config.Servers[config.ActiveServerIndex];
+            var dnsProfile = DnsFailoverManager.GetProfile(config.DnsProfileIndex);
 
             SocksPort = FindFreePort(10808);
             HttpPort = FindFreePort(SocksPort != 10809 ? 10809 : 10810);
             if (HttpPort == SocksPort)
                 HttpPort = FindFreePort(SocksPort + 1);
             ApiPort = FindFreePort(10085);
+
+            var rawServerHost = (vless.Server ?? "").Trim();
+            string dialServerAddress = !string.IsNullOrEmpty(_activeResolvedServerIp)
+                ? _activeResolvedServerIp
+                : rawServerHost;
 
             // VLESS Outbound
             var vnextUser = new Dictionary<string, object>
@@ -139,10 +218,12 @@ namespace bksh2ray
             }
             else if (sec == "tls")
             {
+                // Preserve original hostname as SNI if user left SNI empty while we dial by resolved IP
+                var effectiveSni = !string.IsNullOrWhiteSpace(vless.Sni) ? vless.Sni : rawServerHost;
                 streamSettings["security"] = "tls";
                 streamSettings["tlsSettings"] = new Dictionary<string, object>
                 {
-                    ["serverName"] = vless.Sni ?? "",
+                    ["serverName"] = effectiveSni ?? "",
                     ["fingerprint"] = string.IsNullOrEmpty(vless.Fp) ? "chrome" : vless.Fp
                 };
             }
@@ -157,7 +238,7 @@ namespace bksh2ray
                     {
                         new Dictionary<string, object>
                         {
-                            ["address"] = vless.Server,
+                            ["address"] = dialServerAddress,
                             ["port"] = vless.ServerPort,
                             ["users"] = new[] { vnextUser }
                         }
@@ -166,8 +247,8 @@ namespace bksh2ray
                 ["streamSettings"] = streamSettings
             };
 
-            // Direct domains: corporate, private, local, all Russian TLDs + custom domains
-            var directDomains = new List<string>
+            // Corporate & LAN domains MUST always query OS/Active Directory DNS ("localhost")
+            var corporateLocalDomains = new List<string>
             {
                 "geosite:private",
                 "domain:local",
@@ -182,7 +263,12 @@ namespace bksh2ray
                 "domain:rosseti.ru",
                 "domain:cplus.ru",
                 "domain:teleofis.ru",
-                "domain:tpk-stimul.com",
+                "domain:tpk-stimul.com"
+            };
+
+            // Public Russian & user custom direct domains
+            var publicDirectDomains = new List<string>
+            {
                 "domain:geohide.ru",
                 "domain:dns.geohide.ru",
                 "domain:ru",
@@ -200,12 +286,16 @@ namespace bksh2ray
                     var rule = clean.StartsWith("domain:") || clean.StartsWith("geosite:") || clean.StartsWith("regexp:")
                         ? clean
                         : $"domain:{clean}";
-                    if (!directDomains.Contains(rule))
-                        directDomains.Add(rule);
+                    if (!publicDirectDomains.Contains(rule) && !corporateLocalDomains.Contains(rule))
+                        publicDirectDomains.Add(rule);
                 }
             }
 
-            // Direct IPs: corporate subnets, private subnets (RFC 1918, CGNAT, link-local), GeoHide DNS IPs
+            var allDirectDomains = new List<string>(corporateLocalDomains.Count + publicDirectDomains.Count);
+            allDirectDomains.AddRange(corporateLocalDomains);
+            allDirectDomains.AddRange(publicDirectDomains);
+
+            // Direct IPs: corporate subnets, private subnets (RFC 1918, CGNAT, link-local), GeoHide & Direct RU DNS IPs
             var directIps = new List<string>
             {
                 "geoip:private",
@@ -223,6 +313,12 @@ namespace bksh2ray
                 "37.230.192.0/24"
             };
 
+            foreach (var dnsCidr in DnsFailoverManager.GetAllDirectDnsIps())
+            {
+                if (!directIps.Contains(dnsCidr))
+                    directIps.Add(dnsCidr);
+            }
+
             var rules = new List<Dictionary<string, object>>
             {
                 new() { ["type"] = "field", ["inboundTag"] = new[] { "api" }, ["outboundTag"] = "api" },
@@ -232,7 +328,6 @@ namespace bksh2ray
                 new() { ["type"] = "field", ["outboundTag"] = "direct", ["protocol"] = new[] { "bittorrent" } },
                 new() { ["type"] = "field", ["outboundTag"] = "block", ["domain"] = new[] { "geosite:category-ads-all" } },
                 // Explicit proxy domains (Google, YouTube, Gemini, AI, developer tools)
-                // MUST go through proxy - guaranteed to never route to direct or geoip:ru (prevents real IP leaks)
                 new()
                 {
                     ["type"] = "field",
@@ -273,7 +368,7 @@ namespace bksh2ray
                         "domain:githubassets.com"
                     }
                 },
-                // 1. Corporate, LAN & Private IPs, GeoHide IPs -> Direct
+                // Corporate, LAN & Private IPs, GeoHide & Direct DNS IPs -> Direct
                 new()
                 {
                     ["type"] = "field",
@@ -284,14 +379,11 @@ namespace bksh2ray
 
             if (!isTunMode)
             {
-                // In System Proxy mode, Xray handles direct routing for Russian domains & geoip:ru
-                // In TUN mode, sing-box natively handles all direct domains using auto_detect_interface (bound to physical NIC).
-                // Public IPs must NOT be routed to 'direct' by Xray in TUN mode, because Xray's direct dials loop into the TUN adapter!
                 rules.Add(new Dictionary<string, object>
                 {
                     ["type"] = "field",
                     ["outboundTag"] = "direct",
-                    ["domain"] = directDomains
+                    ["domain"] = allDirectDomains
                 });
                 rules.Add(new Dictionary<string, object>
                 {
@@ -301,13 +393,117 @@ namespace bksh2ray
                 });
             }
 
-            // Everything else (or all traffic sent to proxy from sing-box) -> Proxy (VLESS)
+            // Everything else -> Proxy (VLESS)
             rules.Add(new Dictionary<string, object>
             {
                 ["type"] = "field",
                 ["outboundTag"] = "proxy",
                 ["network"] = "tcp,udp"
             });
+
+            // Build DNS hosts map (including pre-resolved VLESS server domain so Xray never deadlocks on bootstrap)
+            var dnsHosts = new Dictionary<string, object>
+            {
+                ["dns.geohide.ru"] = new[] { "193.233.112.68", "193.233.112.67", "193.233.112.88", "37.230.192.51", "45.155.204.190", "46.8.158.6" },
+                ["geohide.ru"] = new[] { "193.233.112.68", "193.233.112.67", "193.233.112.88", "37.230.192.51", "45.155.204.190", "46.8.158.6" },
+                ["common.dot.dns.yandex.net"] = new[] { "77.88.8.8", "77.88.8.1" },
+                ["dns.adguard-dns.com"] = new[] { "94.140.14.14", "94.140.15.15" },
+                ["dns.alidns.com"] = new[] { "223.5.5.5", "223.6.6.6" },
+                ["dns.google"] = new[] { "8.8.8.8", "8.8.4.4" },
+                ["cloudflare-dns.com"] = new[] { "1.1.1.1", "1.0.0.1" },
+                ["dns.quad9.net"] = new[] { "9.9.9.9", "149.112.112.112" }
+            };
+
+            if (!string.IsNullOrEmpty(rawServerHost) &&
+                !IPAddress.TryParse(rawServerHost, out _) &&
+                _activeResolvedServerAllIps.Count > 0)
+            {
+                dnsHosts[rawServerHost] = _activeResolvedServerAllIps.ToArray();
+            }
+
+            // Build Xray DNS servers list from active DnsProfileDefinition
+            var xrayDnsServers = new List<object>
+            {
+                new Dictionary<string, object>
+                {
+                    ["address"] = "localhost",
+                    ["domains"] = corporateLocalDomains,
+                    ["skipFallback"] = true
+                }
+            };
+
+            // Direct DNS for public Russian domains (used primarily in System Proxy mode)
+            if (dnsProfile.DirectType == "https")
+            {
+                // Use IP-SAN DoH endpoint (223.5.5.5 or 94.140.14.14) in Xray https+local:// so zero OS DNS is needed
+                string xrayLocalDohIp = dnsProfile.DirectServerIp == "77.88.8.8"
+                    ? "94.140.14.14"
+                    : dnsProfile.DirectServerIp;
+                xrayDnsServers.Add(new Dictionary<string, object>
+                {
+                    ["address"] = $"https+local://{xrayLocalDohIp}/dns-query",
+                    ["domains"] = publicDirectDomains,
+                    ["queryStrategy"] = "UseIPv4"
+                });
+            }
+            else if (dnsProfile.DirectType == "tcp")
+            {
+                xrayDnsServers.Add(new Dictionary<string, object>
+                {
+                    ["address"] = $"tcp+local://{dnsProfile.DirectServerIp}",
+                    ["port"] = dnsProfile.DirectPort,
+                    ["domains"] = publicDirectDomains,
+                    ["queryStrategy"] = "UseIPv4"
+                });
+            }
+            else
+            {
+                xrayDnsServers.Add(new Dictionary<string, object>
+                {
+                    ["address"] = dnsProfile.DirectServerIp,
+                    ["port"] = dnsProfile.DirectPort,
+                    ["domains"] = publicDirectDomains,
+                    ["queryStrategy"] = "UseIPv4"
+                });
+                xrayDnsServers.Add(new Dictionary<string, object>
+                {
+                    ["address"] = "193.233.112.68",
+                    ["port"] = 53,
+                    ["domains"] = publicDirectDomains,
+                    ["queryStrategy"] = "UseIPv4"
+                });
+            }
+
+            // Remote DNS (routed securely through VLESS 'proxy' outbound)
+            if (dnsProfile.RemoteType == "https")
+            {
+                xrayDnsServers.Add(new Dictionary<string, object>
+                {
+                    ["address"] = $"https://{dnsProfile.RemoteServerIp}/dns-query",
+                    ["queryStrategy"] = "UseIPv4"
+                });
+                xrayDnsServers.Add(new Dictionary<string, object>
+                {
+                    ["address"] = $"tcp://{dnsProfile.RemoteFallbackTcpIp}",
+                    ["port"] = 53,
+                    ["queryStrategy"] = "UseIPv4"
+                });
+            }
+            else
+            {
+                xrayDnsServers.Add(new Dictionary<string, object>
+                {
+                    ["address"] = $"tcp://{dnsProfile.RemoteServerIp}",
+                    ["port"] = dnsProfile.RemotePort,
+                    ["queryStrategy"] = "UseIPv4"
+                });
+                xrayDnsServers.Add(new Dictionary<string, object>
+                {
+                    ["address"] = $"tcp://{dnsProfile.RemoteFallbackTcpIp}",
+                    ["port"] = 53,
+                    ["queryStrategy"] = "UseIPv4"
+                });
+            }
 
             var xrayConfig = new Dictionary<string, object>
             {
@@ -338,40 +534,9 @@ namespace bksh2ray
                 },
                 ["dns"] = new Dictionary<string, object>
                 {
-                    ["hosts"] = new Dictionary<string, object>
-                    {
-                        ["dns.geohide.ru"] = new[] { "193.233.112.68", "193.233.112.67", "193.233.112.88", "37.230.192.51", "45.155.204.190", "46.8.158.6" },
-                        ["geohide.ru"] = new[] { "193.233.112.68", "193.233.112.67", "193.233.112.88", "37.230.192.51", "45.155.204.190", "46.8.158.6" }
-                    },
+                    ["hosts"] = dnsHosts,
                     ["queryStrategy"] = "UseIPv4",
-                    ["servers"] = new object[]
-                    {
-                        new Dictionary<string, object>
-                        {
-                            ["address"] = "localhost",
-                            ["domains"] = directDomains,
-                            ["skipFallback"] = true
-                        },
-                        new Dictionary<string, object>
-                        {
-                            ["address"] = "193.233.112.68",
-                            ["port"] = 53,
-                            ["domains"] = directDomains,
-                            ["queryStrategy"] = "UseIPv4"
-                        },
-                        new Dictionary<string, object>
-                        {
-                            ["address"] = "8.8.8.8",
-                            ["port"] = 53,
-                            ["queryStrategy"] = "UseIPv4"
-                        },
-                        new Dictionary<string, object>
-                        {
-                            ["address"] = "1.1.1.1",
-                            ["port"] = 53,
-                            ["queryStrategy"] = "UseIPv4"
-                        }
-                    }
+                    ["servers"] = xrayDnsServers.ToArray()
                 },
                 ["inbounds"] = new object[]
                 {
@@ -445,18 +610,32 @@ namespace bksh2ray
 
         public void GenerateSingBoxConfig(AppConfig config, string interfaceName = "singbox_tun_0", string tunAddress = "172.18.0.1/30", string tunDns = "172.18.0.2")
         {
-            var directDomainSuffixes = new List<string>
+            var dnsProfile = DnsFailoverManager.GetProfile(config.DnsProfileIndex);
+
+            // Corporate/LAN suffixes resolved strictly via local DHCP/Active Directory DNS
+            var corporateDomainSuffixes = new List<string>
             {
-                "ru",
-                "su",
-                "xn--p1ai",
+                "local",
+                "corp",
+                "lan",
+                "home",
+                "internal",
+                "intra",
                 "sp.local",
                 "rosseti-ural.ru",
                 "mrsk-ural.ru",
                 "rosseti.ru",
                 "cplus.ru",
                 "teleofis.ru",
-                "tpk-stimul.com",
+                "tpk-stimul.com"
+            };
+
+            // Public Russian & custom direct domain suffixes
+            var publicDirectSuffixes = new List<string>
+            {
+                "ru",
+                "su",
+                "xn--p1ai",
                 "geohide.ru",
                 "dns.geohide.ru"
             };
@@ -464,11 +643,19 @@ namespace bksh2ray
             foreach (var d in config.CustomDirectDomains)
             {
                 var clean = d.Trim().ToLowerInvariant().TrimStart('.');
-                if (!string.IsNullOrEmpty(clean) && !directDomainSuffixes.Contains(clean))
-                    directDomainSuffixes.Add(clean);
+                if (!string.IsNullOrEmpty(clean) &&
+                    !publicDirectSuffixes.Contains(clean) &&
+                    !corporateDomainSuffixes.Contains(clean))
+                {
+                    publicDirectSuffixes.Add(clean);
+                }
             }
 
-            // Exclude direct IPs, LAN subnets, DNS, and server endpoints from TUN auto_route to prevent infinite loops
+            var allDirectSuffixes = new List<string>(corporateDomainSuffixes.Count + publicDirectSuffixes.Count);
+            allDirectSuffixes.AddRange(corporateDomainSuffixes);
+            allDirectSuffixes.AddRange(publicDirectSuffixes);
+
+            // Exclude direct IPs, LAN subnets, direct DNS, and VLESS server endpoints from TUN auto_route
             var directIps = new List<string>
             {
                 "127.0.0.0/8",
@@ -484,20 +671,25 @@ namespace bksh2ray
                 "37.230.192.0/24"
             };
 
-            var routeExcludeAddresses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            var routeExcludeAddresses = new HashSet<string>(directIps, StringComparer.OrdinalIgnoreCase);
+
+            foreach (var dnsCidr in DnsFailoverManager.GetAllDirectDnsIps())
             {
-                "127.0.0.0/8",
-                "10.0.0.0/8",
-                "172.16.0.0/12",
-                "192.168.0.0/16",
-                "169.254.0.0/16",
-                "217.65.83.0/24",
-                "109.202.29.0/24",
-                "193.233.112.0/24",
-                "45.155.204.0/24",
-                "46.8.158.0/24",
-                "37.230.192.0/24"
-            };
+                routeExcludeAddresses.Add(dnsCidr);
+                if (!directIps.Contains(dnsCidr))
+                    directIps.Add(dnsCidr);
+            }
+
+            // Add all resolved IPs of the active VLESS server + cached/literal IPs of all configured servers
+            foreach (var ip in _activeResolvedServerAllIps)
+            {
+                if (IPAddress.TryParse(ip, out var parsed) && parsed.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    var cidr = $"{parsed}/32";
+                    routeExcludeAddresses.Add(cidr);
+                    if (!directIps.Contains(cidr)) directIps.Add(cidr);
+                }
+            }
 
             if (config.Servers != null)
             {
@@ -518,28 +710,56 @@ namespace bksh2ray
                     else
                     {
                         var lowerHost = host.ToLowerInvariant();
-                        if (!directDomainSuffixes.Contains(lowerHost))
-                            directDomainSuffixes.Add(lowerHost);
+                        if (!allDirectSuffixes.Contains(lowerHost))
+                            allDirectSuffixes.Add(lowerHost);
 
-                        try
+                        if (!string.IsNullOrWhiteSpace(s.LastResolvedIp) &&
+                            IPAddress.TryParse(s.LastResolvedIp.Trim(), out var cachedIp) &&
+                            cachedIp.AddressFamily == AddressFamily.InterNetwork)
                         {
-                            var ips = Dns.GetHostAddresses(host);
-                            foreach (var a in ips)
-                            {
-                                if (a.AddressFamily == AddressFamily.InterNetwork)
-                                {
-                                    var cidr = $"{a}/32";
-                                    routeExcludeAddresses.Add(cidr);
-                                    if (!directIps.Contains(cidr)) directIps.Add(cidr);
-                                }
-                            }
+                            var cidr = $"{cachedIp}/32";
+                            routeExcludeAddresses.Add(cidr);
+                            if (!directIps.Contains(cidr)) directIps.Add(cidr);
                         }
-                        catch { }
                     }
                 }
             }
 
-            var singBoxLogFile = Path.Combine(_appDir, "singbox.log");
+            // Build Sing-box 1.14+ typed DNS servers from active DnsProfileDefinition
+            var dnsDirectRuServer = new Dictionary<string, object>
+            {
+                ["tag"] = "dns-direct-ru",
+                ["type"] = dnsProfile.DirectType,
+                ["server"] = dnsProfile.DirectServerIp,
+                ["server_port"] = dnsProfile.DirectPort
+            };
+            if (dnsProfile.DirectType == "https")
+            {
+                dnsDirectRuServer["path"] = "/dns-query";
+                dnsDirectRuServer["tls"] = new Dictionary<string, object>
+                {
+                    ["enabled"] = true,
+                    ["server_name"] = dnsProfile.DirectTlsSni
+                };
+            }
+
+            var dnsRemoteServer = new Dictionary<string, object>
+            {
+                ["tag"] = "dns-remote",
+                ["type"] = dnsProfile.RemoteType,
+                ["server"] = dnsProfile.RemoteServerIp,
+                ["server_port"] = dnsProfile.RemotePort,
+                ["detour"] = "proxy"
+            };
+            if (dnsProfile.RemoteType == "https")
+            {
+                dnsRemoteServer["path"] = "/dns-query";
+                dnsRemoteServer["tls"] = new Dictionary<string, object>
+                {
+                    ["enabled"] = true,
+                    ["server_name"] = dnsProfile.RemoteTlsSni
+                };
+            }
 
             var singBoxConfig = new Dictionary<string, object>
             {
@@ -555,31 +775,23 @@ namespace bksh2ray
                     {
                         new Dictionary<string, object>
                         {
-                            ["tag"] = "dns-direct",
+                            ["tag"] = "dns-local",
                             ["type"] = "local"
                         },
-                        new Dictionary<string, object>
-                        {
-                            ["tag"] = "dns-remote",
-                            ["type"] = "tcp",
-                            ["server"] = "1.1.1.1",
-                            ["server_port"] = 53,
-                            ["detour"] = "proxy"
-                        },
-                        new Dictionary<string, object>
-                        {
-                            ["tag"] = "dns-geohide-udp",
-                            ["type"] = "udp",
-                            ["server"] = "193.233.112.68",
-                            ["server_port"] = 53
-                        }
+                        dnsDirectRuServer,
+                        dnsRemoteServer
                     },
                     ["rules"] = new object[]
                     {
                         new Dictionary<string, object>
                         {
-                            ["domain_suffix"] = directDomainSuffixes.ToArray(),
-                            ["server"] = "dns-direct"
+                            ["domain_suffix"] = corporateDomainSuffixes.ToArray(),
+                            ["server"] = "dns-local"
+                        },
+                        new Dictionary<string, object>
+                        {
+                            ["domain_suffix"] = publicDirectSuffixes.ToArray(),
+                            ["server"] = "dns-direct-ru"
                         }
                     },
                     ["final"] = "dns-remote",
@@ -616,7 +828,7 @@ namespace bksh2ray
                 },
                 ["route"] = new Dictionary<string, object>
                 {
-                    ["default_domain_resolver"] = "dns-direct",
+                    ["default_domain_resolver"] = "dns-local",
                     ["rules"] = new object[]
                     {
                         new Dictionary<string, object>
@@ -628,7 +840,7 @@ namespace bksh2ray
                             ["protocol"] = "dns",
                             ["action"] = "hijack-dns"
                         },
-                        // Block QUIC (UDP 443) locally so browsers fall back to TCP immediately (prevents YouTube 5s hang)
+                        // Block QUIC (UDP 443) locally so browsers fall back to TCP immediately
                         new Dictionary<string, object>
                         {
                             ["port"] = 443,
@@ -682,7 +894,7 @@ namespace bksh2ray
                         },
                         new Dictionary<string, object>
                         {
-                            ["domain_suffix"] = directDomainSuffixes.ToArray(),
+                            ["domain_suffix"] = allDirectSuffixes.ToArray(),
                             ["outbound"] = "direct"
                         }
                     },
@@ -699,17 +911,221 @@ namespace bksh2ray
         {
             lock (_startStopLock)
             {
-                if (IsRunning) return true;
+                if (_process != null && !_process.HasExited) return true;
 
-                CurrentMode = (config.Mode ?? "proxy").ToLowerInvariant();
-                if (CurrentMode == "tun")
+                _manualStopRequested = false;
+                _lastActiveConfig = config;
+                ResetDnsWatchdogWindow();
+
+                PrepareServerEndpointAndDnsProfile(config);
+                return StartInternalLocked(config);
+            }
+        }
+
+        private bool StartInternalLocked(AppConfig config)
+        {
+            _lastStartOrSwitchUtc = DateTime.UtcNow;
+            var profile = DnsFailoverManager.GetProfile(config.DnsProfileIndex);
+            EmitLog($"[DNS] Активный профиль: «{profile.Name}»");
+
+            CurrentMode = (config.Mode ?? "proxy").ToLowerInvariant();
+            if (CurrentMode == "tun")
+            {
+                return StartTun(config);
+            }
+            else
+            {
+                return StartProxy(config);
+            }
+        }
+
+        private void EmitLog(string message)
+        {
+            if (!string.IsNullOrWhiteSpace(message))
+            {
+                LogReceived?.Invoke(message);
+            }
+        }
+
+        private void OnEngineLogReceived(string prefix, string? rawLine)
+        {
+            if (string.IsNullOrEmpty(rawLine))
+                return;
+
+            var clean = StripAnsi(rawLine);
+            if (string.IsNullOrWhiteSpace(clean))
+                return;
+
+            LogReceived?.Invoke(string.IsNullOrEmpty(prefix) ? clean : $"{prefix}{clean}");
+            InspectLogLineForDnsSelfHealing(clean);
+        }
+
+        private void ResetDnsWatchdogWindow()
+        {
+            lock (_dnsLogMonitorLock)
+            {
+                _recentDnsFailureTimes.Clear();
+            }
+        }
+
+        private void InspectLogLineForDnsSelfHealing(string cleanLine)
+        {
+            if (_manualStopRequested || _isRecoveringDns || Volatile.Read(ref _dnsHealingInProgress) == 1)
+                return;
+
+            // Allow tunnel & DNS sockets to settle right after startup or a recent profile switch
+            if ((DateTime.UtcNow - _lastStartOrSwitchUtc).TotalSeconds < 4.5)
+                return;
+
+            var cfg = _lastActiveConfig;
+            if (cfg == null)
+                return;
+
+            string? activeHost = null;
+            if (cfg.ActiveServerIndex >= 0 && cfg.ActiveServerIndex < cfg.Servers.Count)
+            {
+                activeHost = cfg.Servers[cfg.ActiveServerIndex].Server;
+            }
+
+            var issueKind = DnsFailoverManager.ClassifyDnsLogIssue(cleanLine, activeHost, out string reason);
+            if (issueKind == DnsIssueKind.None)
+                return;
+
+            bool shouldTrigger = false;
+            lock (_dnsLogMonitorLock)
+            {
+                var now = DateTime.UtcNow;
+                if ((now - _lastStartOrSwitchUtc).TotalSeconds < DnsSwitchCooldownSeconds &&
+                    issueKind != DnsIssueKind.ServerEndpointFailure)
                 {
-                    return StartTun(config);
+                    return;
                 }
-                else
+
+                while (_recentDnsFailureTimes.Count > 0 &&
+                       (now - _recentDnsFailureTimes.Peek()).TotalSeconds > DnsFailureWindowSeconds)
                 {
-                    return StartProxy(config);
+                    _recentDnsFailureTimes.Dequeue();
                 }
+
+                _recentDnsFailureTimes.Enqueue(now);
+
+                // Server endpoint lookup/dial failure counts double so dead server DNS recovers faster
+                if (issueKind == DnsIssueKind.ServerEndpointFailure)
+                {
+                    _recentDnsFailureTimes.Enqueue(now);
+                }
+
+                if (_recentDnsFailureTimes.Count >= DnsFailureThreshold)
+                {
+                    _recentDnsFailureTimes.Clear();
+                    shouldTrigger = true;
+                }
+            }
+
+            if (shouldTrigger && Interlocked.CompareExchange(ref _dnsHealingInProgress, 1, 0) == 0)
+            {
+                _ = Task.Run(() => PerformDnsSelfHealingAsync(reason));
+            }
+        }
+
+        private async Task PerformDnsSelfHealingAsync(string triggerReason)
+        {
+            try
+            {
+                var cfg = _lastActiveConfig;
+                if (cfg == null || _manualStopRequested)
+                    return;
+
+                int failedProfileIdx = cfg.DnsProfileIndex;
+                var failedProfile = DnsFailoverManager.GetProfile(failedProfileIdx);
+
+                EmitLog($"[DNS-Автозащита] Обнаружены ошибки DNS в журнале ({triggerReason}) на профиле «{failedProfile.Name}». Переключение DNS...");
+                AppLogger.Warn($"[DNS-AutoFix] Triggered by '{triggerReason}' on profile #{failedProfileIdx} ({failedProfile.Name}).");
+
+                // 1. Tear down current processes while holding _isRecoveringDns = true so UI stays in connected state
+                lock (_startStopLock)
+                {
+                    if (_manualStopRequested || (_process == null && !_isRecoveringDns))
+                        return;
+
+                    _isRecoveringDns = true;
+                    StopProcessesLocked(notifyStateChanged: false);
+                }
+
+                // 2. Flush poisoned/stale OS DNS cache on clean physical interface
+                DnsFailoverManager.FlushWindowsDnsCache();
+
+                // 3. Re-resolve VLESS server endpoint across DoH/DoT/TCP/UDP + verify TCP reachability
+                if (cfg.ActiveServerIndex >= 0 && cfg.ActiveServerIndex < cfg.Servers.Count)
+                {
+                    var activeSrv = cfg.Servers[cfg.ActiveServerIndex];
+                    var host = (activeSrv.Server ?? "").Trim();
+                    if (!string.IsNullOrEmpty(host))
+                    {
+                        var srvRes = await DnsFailoverManager.ResolveServerEndpointAsync(activeSrv, timeoutMs: 2800).ConfigureAwait(false);
+                        if (!string.IsNullOrEmpty(srvRes.PrimaryIp))
+                        {
+                            _activeResolvedServerIp = srvRes.PrimaryIp;
+                            _activeResolvedServerAllIps = srvRes.AllIps.Count > 0 ? srvRes.AllIps : new List<string> { srvRes.PrimaryIp };
+                            if (srvRes.TcpPortReachable && !IPAddress.TryParse(host, out _))
+                            {
+                                activeSrv.LastResolvedIp = srvRes.PrimaryIp;
+                                EmitLog($"[DNS-Автозащита] Проверен адрес сервера {host} → {srvRes.PrimaryIp} ({srvRes.ResolverSource}).");
+                            }
+                        }
+                    }
+                }
+
+                // 4. Benchmark and select fastest healthy alternate DNS profile
+                lock (_dnsLogMonitorLock)
+                {
+                    _recentlyFailedProfiles.Add(failedProfileIdx);
+                    if (_recentlyFailedProfiles.Count >= DnsFailoverManager.Profiles.Count)
+                    {
+                        _recentlyFailedProfiles.Clear();
+                        _recentlyFailedProfiles.Add(failedProfileIdx);
+                    }
+                }
+
+                HashSet<int> failedSnapshot;
+                lock (_dnsLogMonitorLock)
+                {
+                    failedSnapshot = new HashSet<int>(_recentlyFailedProfiles);
+                }
+
+                var nextProfile = await DnsFailoverManager.SelectBestAlternateProfileAsync(failedProfileIdx, failedSnapshot).ConfigureAwait(false);
+                cfg.DnsProfileIndex = nextProfile.Index;
+                try { ConfigChanged?.Invoke(); } catch { }
+
+                // 5. Restart Xray (+ Sing-box in TUN mode) with new DNS profile
+                lock (_startStopLock)
+                {
+                    if (_manualStopRequested)
+                    {
+                        _isRecoveringDns = false;
+                        return;
+                    }
+
+                    ResetDnsWatchdogWindow();
+                    StartInternalLocked(cfg);
+                    _isRecoveringDns = false;
+                }
+
+                EmitLog($"[DNS-Автозащита] Переключено на «{nextProfile.Name}» ({nextProfile.ShortDescription}).");
+                AppLogger.Info($"[DNS-AutoFix] Switched to DNS profile #{nextProfile.Index}: {nextProfile.Name}");
+                StateChanged?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("[DNS-AutoFix] Error during automatic DNS failover", ex);
+                EmitLog($"[DNS-Автозащита] Ошибка при переключении DNS: {ex.Message}");
+                _isRecoveringDns = false;
+                StateChanged?.Invoke();
+            }
+            finally
+            {
+                _isRecoveringDns = false;
+                Interlocked.Exchange(ref _dnsHealingInProgress, 0);
             }
         }
 
@@ -722,7 +1138,9 @@ namespace bksh2ray
                     if (ni.OperationalStatus != OperationalStatus.Up) continue;
                     if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
                     if (ni.Name.IndexOf("tun", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    if (ni.Name.IndexOf("bksh_", StringComparison.OrdinalIgnoreCase) >= 0) continue;
                     if (ni.Description.IndexOf("tun", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    if (ni.Description.IndexOf("wintun", StringComparison.OrdinalIgnoreCase) >= 0) continue;
 
                     var props = ni.GetIPProperties();
                     foreach (var gw in props.GatewayAddresses)
@@ -864,18 +1282,22 @@ namespace bksh2ray
             };
             startInfo.EnvironmentVariables["xray.location.asset"] = _binDir;
 
-            _process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-            _process.OutputDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) LogReceived?.Invoke(StripAnsi(e.Data)); };
-            _process.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) LogReceived?.Invoke(StripAnsi(e.Data)); };
-            _process.Exited += (s, e) =>
+            var xrayProc = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+            xrayProc.OutputDataReceived += (s, e) => OnEngineLogReceived("", e.Data);
+            xrayProc.ErrorDataReceived += (s, e) => OnEngineLogReceived("", e.Data);
+            xrayProc.Exited += (s, e) =>
             {
-                SystemProxy.SetProxy(false);
-                StateChanged?.Invoke();
+                if (ReferenceEquals(_process, xrayProc) && !_isRecoveringDns)
+                {
+                    SystemProxy.SetProxy(false);
+                    StateChanged?.Invoke();
+                }
             };
 
-            _process.Start();
-            _process.BeginOutputReadLine();
-            _process.BeginErrorReadLine();
+            _process = xrayProc;
+            xrayProc.Start();
+            xrayProc.BeginOutputReadLine();
+            xrayProc.BeginErrorReadLine();
 
             SystemProxy.SetProxy(true, "127.0.0.1", HttpPort, config.CustomDirectDomains);
 
@@ -924,6 +1346,14 @@ namespace bksh2ray
             var gateway = GetPhysicalDefaultGateway();
             if (!string.IsNullOrEmpty(gateway))
             {
+                foreach (var resolvedIp in _activeResolvedServerAllIps)
+                {
+                    if (IPAddress.TryParse(resolvedIp, out var rip) && rip.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        AddHostRoute(rip.ToString(), gateway, "255.255.255.255");
+                    }
+                }
+
                 if (config.Servers != null)
                 {
                     foreach (var s in config.Servers)
@@ -934,24 +1364,20 @@ namespace bksh2ray
                         {
                             AddHostRoute(ip.ToString(), gateway, "255.255.255.255");
                         }
-                        else
+                        else if (!string.IsNullOrWhiteSpace(s.LastResolvedIp) &&
+                                 IPAddress.TryParse(s.LastResolvedIp.Trim(), out var cachedIp) &&
+                                 cachedIp.AddressFamily == AddressFamily.InterNetwork)
                         {
-                            try
-                            {
-                                foreach (var a in Dns.GetHostAddresses(host))
-                                {
-                                    if (a.AddressFamily == AddressFamily.InterNetwork)
-                                    {
-                                        AddHostRoute(a.ToString(), gateway, "255.255.255.255");
-                                    }
-                                }
-                            }
-                            catch { }
+                            AddHostRoute(cachedIp.ToString(), gateway, "255.255.255.255");
                         }
                     }
                 }
 
-                // Subnets for GeoHide DNS and corporate networks
+                // Direct DNS & GeoHide subnets routed via physical gateway
+                AddHostRoute("77.88.8.8", gateway, "255.255.255.255");
+                AddHostRoute("77.88.8.1", gateway, "255.255.255.255");
+                AddHostRoute("94.140.14.14", gateway, "255.255.255.255");
+                AddHostRoute("223.5.5.5", gateway, "255.255.255.255");
                 AddHostRoute("193.233.112.0", gateway, "255.255.255.0");
                 AddHostRoute("45.155.204.0", gateway, "255.255.255.0");
                 AddHostRoute("46.8.158.0", gateway, "255.255.255.0");
@@ -960,7 +1386,7 @@ namespace bksh2ray
                 AddHostRoute("109.202.29.0", gateway, "255.255.255.0");
             }
 
-            // 1. Generate Xray config and start Xray backend to handle VLESS and GeoHide DNS
+            // 1. Generate Xray config and start Xray backend to handle VLESS
             GenerateConfig(config, isTunMode: true);
 
             var xrayStartInfo = new ProcessStartInfo
@@ -975,14 +1401,15 @@ namespace bksh2ray
             };
             xrayStartInfo.EnvironmentVariables["xray.location.asset"] = _binDir;
 
-            _process = new Process { StartInfo = xrayStartInfo, EnableRaisingEvents = true };
-            _process.OutputDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) LogReceived?.Invoke(StripAnsi(e.Data)); };
-            _process.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data)) LogReceived?.Invoke(StripAnsi(e.Data)); };
+            var xrayProc = new Process { StartInfo = xrayStartInfo, EnableRaisingEvents = true };
+            xrayProc.OutputDataReceived += (s, e) => OnEngineLogReceived("", e.Data);
+            xrayProc.ErrorDataReceived += (s, e) => OnEngineLogReceived("", e.Data);
 
-            _process.Start();
-            _process.BeginOutputReadLine();
-            _process.BeginErrorReadLine();
-            Thread.Sleep(300);
+            _process = xrayProc;
+            xrayProc.Start();
+            xrayProc.BeginOutputReadLine();
+            xrayProc.BeginErrorReadLine();
+            Thread.Sleep(250);
 
             // 2. Generate Sing-box TUN config with unique interface name to prevent Wintun registry collisions
             int sessionIndex = Interlocked.Increment(ref _tunSessionCounter);
@@ -1012,7 +1439,7 @@ namespace bksh2ray
             {
                 if (attempt > 1)
                 {
-                    LogReceived?.Invoke($"[TUN] Ошибка инициализации адаптера (попытка {attempt - 1}/{maxAttempts}). Автоматический перезапуск профиля...");
+                    EmitLog($"[TUN] Ошибка инициализации адаптера (попытка {attempt - 1}/{maxAttempts}). Автоматический перезапуск профиля...");
                     try
                     {
                         if (_singBoxProcess != null && !_singBoxProcess.HasExited)
@@ -1039,11 +1466,15 @@ namespace bksh2ray
                 // Verify Xray backend is still running; restart if needed
                 if (_process == null || _process.HasExited)
                 {
-                    LogReceived?.Invoke("[TUN] Перезапуск Xray backend...");
+                    EmitLog("[TUN] Перезапуск Xray backend...");
                     try { _process?.Kill(); } catch { }
-                    _process = Process.Start(xrayStartInfo);
-                    _process?.BeginOutputReadLine();
-                    _process?.BeginErrorReadLine();
+                    var restartedXray = new Process { StartInfo = xrayStartInfo, EnableRaisingEvents = true };
+                    restartedXray.OutputDataReceived += (s, e) => OnEngineLogReceived("", e.Data);
+                    restartedXray.ErrorDataReceived += (s, e) => OnEngineLogReceived("", e.Data);
+                    restartedXray.Start();
+                    restartedXray.BeginOutputReadLine();
+                    restartedXray.BeginErrorReadLine();
+                    _process = restartedXray;
                     Thread.Sleep(200);
                 }
 
@@ -1056,9 +1487,9 @@ namespace bksh2ray
                     {
                         if (string.IsNullOrEmpty(raw)) return;
                         var clean = StripAnsi(raw);
-                        LogReceived?.Invoke("[TUN] " + clean);
+                        OnEngineLogReceived("[TUN] ", clean);
 
-                        // Instant error detection within 1 second!
+                        // Instant error detection within 1 second
                         if (clean.Contains("Cannot create a file", StringComparison.OrdinalIgnoreCase) ||
                             clean.Contains("Element not found", StringComparison.OrdinalIgnoreCase) ||
                             clean.Contains("take too much time", StringComparison.OrdinalIgnoreCase) ||
@@ -1068,11 +1499,10 @@ namespace bksh2ray
                             clean.Contains("failed to open tun", StringComparison.OrdinalIgnoreCase))
                         {
                             hasFailed = true;
-                            tunReadyEvent.Set(); // unblock wait loop immediately!
+                            tunReadyEvent.Set();
                             return;
                         }
 
-                        // Success signals from sing-box
                         if (clean.Contains("started at", StringComparison.OrdinalIgnoreCase) ||
                             clean.Contains("sing-box started", StringComparison.OrdinalIgnoreCase))
                         {
@@ -1088,8 +1518,6 @@ namespace bksh2ray
                     _singBoxProcess.BeginOutputReadLine();
                     _singBoxProcess.BeginErrorReadLine();
 
-                    // Detect success or failure in at most 1.0s (normal startup is ~0.5s)
-                    // If sing-box fails or exits, unblock immediately (< 50ms)!
                     int waited = 0;
                     while (waited < 1000)
                     {
@@ -1105,7 +1533,6 @@ namespace bksh2ray
                     }
                     else
                     {
-                        // Failure detected within 1 second - kill immediately so it doesn't linger
                         try
                         {
                             if (_singBoxProcess != null && !_singBoxProcess.HasExited)
@@ -1125,13 +1552,29 @@ namespace bksh2ray
 
             if (!startedSuccessfully)
             {
-                Stop();
+                StopProcessesLocked(notifyStateChanged: true);
                 throw new InvalidOperationException("Не удалось инициализировать виртуальный адаптер TUN. Автоматический повтор профиля...");
             }
 
-            // Hook exit handlers now that both processes are verified running
-            if (_process != null) _process.Exited += (s, e) => Stop();
-            if (_singBoxProcess != null) _singBoxProcess.Exited += (s, e) => Stop();
+            // Guard Exited handlers by process reference so old killed instances never stop a newly restarted session
+            var boundXray = _process;
+            var boundSingBox = _singBoxProcess;
+            if (boundXray != null)
+            {
+                boundXray.Exited += (s, e) =>
+                {
+                    if (ReferenceEquals(_process, boundXray) && !_isRecoveringDns)
+                        Stop();
+                };
+            }
+            if (boundSingBox != null)
+            {
+                boundSingBox.Exited += (s, e) =>
+                {
+                    if (ReferenceEquals(_singBoxProcess, boundSingBox) && !_isRecoveringDns)
+                        Stop();
+                };
+            }
 
             // Disable system proxy (transparent TUN routing)
             SystemProxy.SetProxy(false);
@@ -1140,7 +1583,7 @@ namespace bksh2ray
             _statsCts = new CancellationTokenSource();
             _ = RunStatsWorkerAsync(_statsCts.Token);
 
-            LogReceived?.Invoke($"[TUN] Адаптер {_currentTunInterface} запущен, трафик маршрутизируется через VLESS");
+            EmitLog($"[TUN] Адаптер {_currentTunInterface} запущен, трафик маршрутизируется через VLESS");
             StateChanged?.Invoke();
             return true;
         }
@@ -1149,46 +1592,75 @@ namespace bksh2ray
         {
             lock (_startStopLock)
             {
-                SystemProxy.SetProxy(false);
-                RemoveHostRoutes();
+                _manualStopRequested = true;
+                _isRecoveringDns = false;
+                ResetDnsWatchdogWindow();
+                StopProcessesLocked(notifyStateChanged: true);
+            }
+        }
 
-                _statsCts?.Cancel();
-                _statsCts = null;
+        private void StopProcessesLocked(bool notifyStateChanged)
+        {
+            SystemProxy.SetProxy(false);
+            RemoveHostRoutes();
 
-                if (_singBoxProcess != null && !_singBoxProcess.HasExited)
+            _statsCts?.Cancel();
+            _statsCts = null;
+
+            var sb = _singBoxProcess;
+            _singBoxProcess = null;
+            if (sb != null && !sb.HasExited)
+            {
+                try
                 {
-                    try
-                    {
-                        _singBoxProcess.Kill();
-                        _singBoxProcess.WaitForExit(1000);
-                    }
-                    catch { }
+                    sb.Kill();
+                    sb.WaitForExit(1000);
                 }
-                _singBoxProcess = null;
+                catch { }
+            }
 
-                if (_process != null && !_process.HasExited)
+            var xr = _process;
+            _process = null;
+            if (xr != null && !xr.HasExited)
+            {
+                try
                 {
-                    try
-                    {
-                        _process.Kill();
-                        _process.WaitForExit(1000);
-                    }
-                    catch { }
+                    xr.Kill();
+                    xr.WaitForExit(1000);
                 }
-                _process = null;
+                catch { }
+            }
 
-                KillOrphanProcesses();
+            KillOrphanProcesses();
 
+            if (notifyStateChanged)
+            {
                 StateChanged?.Invoke();
             }
         }
 
         public void RestartIfRunning(AppConfig config)
         {
-            if (!IsRunning) return;
-            Stop();
-            Thread.Sleep(500);
-            Start(config);
+            lock (_startStopLock)
+            {
+                if (!IsRunning) return;
+                _isRecoveringDns = true;
+                try
+                {
+                    StopProcessesLocked(notifyStateChanged: false);
+                    Thread.Sleep(350);
+                    _manualStopRequested = false;
+                    _lastActiveConfig = config;
+                    ResetDnsWatchdogWindow();
+                    PrepareServerEndpointAndDnsProfile(config);
+                    StartInternalLocked(config);
+                }
+                finally
+                {
+                    _isRecoveringDns = false;
+                    StateChanged?.Invoke();
+                }
+            }
         }
 
         private async Task RunStatsWorkerAsync(CancellationToken token)
@@ -1197,7 +1669,7 @@ namespace bksh2ray
             long prevUp = 0;
             var prevTime = DateTime.UtcNow;
 
-            while (!token.IsCancellationRequested && IsRunning)
+            while (!token.IsCancellationRequested && (_process != null && !_process.HasExited))
             {
                 await Task.Delay(1000, token);
                 var now = DateTime.UtcNow;

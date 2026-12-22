@@ -44,6 +44,9 @@ namespace bksh2ray
 
         [JsonPropertyName("total_bytes")]
         public long TotalBytes { get; set; } = 0;
+
+        [JsonPropertyName("last_resolved_ip")]
+        public string LastResolvedIp { get; set; } = "";
     }
 
     public class AppConfig
@@ -62,6 +65,9 @@ namespace bksh2ray
 
         [JsonPropertyName("mode")]
         public string Mode { get; set; } = "proxy";
+
+        [JsonPropertyName("dns_profile_index")]
+        public int DnsProfileIndex { get; set; } = 0;
 
         [JsonPropertyName("custom_direct_domains")]
         public List<string> CustomDirectDomains { get; set; } = new();
