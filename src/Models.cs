@@ -47,6 +47,10 @@ namespace bksh2ray
 
         [JsonPropertyName("last_resolved_ip")]
         public string LastResolvedIp { get; set; } = "";
+
+        // 0 = обычный режим, 1..3 = фрагментация TLS ClientHello против DPI провайдера
+        [JsonPropertyName("anti_dpi_level")]
+        public int AntiDpiLevel { get; set; } = 0;
     }
 
     public class AppConfig

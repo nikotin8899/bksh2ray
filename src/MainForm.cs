@@ -1142,7 +1142,17 @@ namespace bksh2ray
             WindowState = FormWindowState.Normal;
             Activate();
             BringToFront();
+            try
+            {
+                TopMost = true;
+                TopMost = false;
+                SetForegroundWindow(Handle);
+            }
+            catch { }
         }
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         private void ExitApplication()
         {

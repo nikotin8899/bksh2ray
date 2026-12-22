@@ -47,6 +47,15 @@ namespace bksh2ray
         private const int DnsFailureThreshold = 3;
         private const int DnsSwitchCooldownSeconds = 14;
 
+        // Tunnel connectivity watchdog (detects DPI silently dropping VLESS/Reality handshake)
+        public const int MaxAntiDpiLevel = 3;
+        private int _connectivityHealingInProgress = 0;
+        private DateTime _lastProbeUtc = DateTime.MinValue;
+        private DateTime _lastDownGrowthUtc = DateTime.UtcNow;
+        private DateTime _lastUpGrowthUtc = DateTime.MinValue;
+        private long _lastObservedDown = 0;
+        private long _lastObservedUp = 0;
+
         private static readonly System.Text.RegularExpressions.Regex AnsiRegex =
             new(@"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])", System.Text.RegularExpressions.RegexOptions.Compiled);
 
@@ -201,13 +210,15 @@ namespace bksh2ray
             };
 
             var sec = string.IsNullOrEmpty(vless.Security) ? "none" : vless.Security;
+            int antiDpiLevel = Math.Clamp(vless.AntiDpiLevel, 0, MaxAntiDpiLevel);
+            string effectiveFp = string.IsNullOrEmpty(vless.Fp) ? "chrome" : vless.Fp;
             if (sec == "reality")
             {
                 streamSettings["security"] = "reality";
                 var reality = new Dictionary<string, object>
                 {
                     ["show"] = false,
-                    ["fingerprint"] = string.IsNullOrEmpty(vless.Fp) ? "chrome" : vless.Fp,
+                    ["fingerprint"] = effectiveFp,
                     ["serverName"] = vless.Sni ?? "",
                     ["publicKey"] = vless.Pbk ?? "",
                     ["shortId"] = vless.Sid ?? ""
@@ -224,7 +235,38 @@ namespace bksh2ray
                 streamSettings["tlsSettings"] = new Dictionary<string, object>
                 {
                     ["serverName"] = effectiveSni ?? "",
-                    ["fingerprint"] = string.IsNullOrEmpty(vless.Fp) ? "chrome" : vless.Fp
+                    ["fingerprint"] = effectiveFp
+                };
+            }
+
+            // Anti-DPI: route VLESS socket through local freedom outbound that fragments the TLS ClientHello
+            Dictionary<string, object>? fragmentOutbound = null;
+            if (antiDpiLevel > 0)
+            {
+                var frag = antiDpiLevel switch
+                {
+                    1 => new Dictionary<string, object> { ["packets"] = "tlshello", ["length"] = "100-200", ["interval"] = "10-20" },
+                    2 => new Dictionary<string, object> { ["packets"] = "tlshello", ["length"] = "10-30", ["interval"] = "10-20" },
+                    _ => new Dictionary<string, object> { ["packets"] = "tlshello", ["length"] = "3-8", ["interval"] = "5-15" }
+                };
+                fragmentOutbound = new Dictionary<string, object>
+                {
+                    ["protocol"] = "freedom",
+                    ["tag"] = "fragment",
+                    ["settings"] = new Dictionary<string, object>
+                    {
+                        ["domainStrategy"] = "AsIs",
+                        ["fragment"] = frag
+                    },
+                    ["streamSettings"] = new Dictionary<string, object>
+                    {
+                        ["sockopt"] = new Dictionary<string, object> { ["tcpNoDelay"] = true }
+                    }
+                };
+                streamSettings["sockopt"] = new Dictionary<string, object>
+                {
+                    ["dialerProxy"] = "fragment",
+                    ["tcpNoDelay"] = true
                 };
             }
 
@@ -576,13 +618,7 @@ namespace bksh2ray
                         ["tag"] = "http-in"
                     }
                 },
-                ["outbounds"] = new object[]
-                {
-                    outboundProxy,
-                    new Dictionary<string, object> { ["protocol"] = "freedom", ["tag"] = "direct" },
-                    new Dictionary<string, object> { ["protocol"] = "blackhole", ["tag"] = "block" },
-                    new Dictionary<string, object> { ["protocol"] = "dns", ["tag"] = "dns-out" }
-                },
+                ["outbounds"] = BuildOutbounds(outboundProxy, fragmentOutbound),
                 ["routing"] = new Dictionary<string, object>
                 {
                     ["domainStrategy"] = "IPIfNonMatch",
@@ -918,13 +954,25 @@ namespace bksh2ray
                 ResetDnsWatchdogWindow();
 
                 PrepareServerEndpointAndDnsProfile(config);
-                return StartInternalLocked(config);
+                bool ok = StartInternalLocked(config);
+                if (ok) ScheduleConnectivityCheck("запуск", 2500);
+                return ok;
             }
         }
 
         private bool StartInternalLocked(AppConfig config)
         {
             _lastStartOrSwitchUtc = DateTime.UtcNow;
+            _lastDownGrowthUtc = DateTime.UtcNow;
+            _lastUpGrowthUtc = DateTime.MinValue;
+            _lastObservedDown = 0;
+            _lastObservedUp = 0;
+            if (config.ActiveServerIndex >= 0 && config.ActiveServerIndex < config.Servers.Count)
+            {
+                int lvl = config.Servers[config.ActiveServerIndex].AntiDpiLevel;
+                if (lvl > 0)
+                    EmitLog($"[Анти-DPI] Включена фрагментация TLS (уровень {lvl}/{MaxAntiDpiLevel})");
+            }
             var profile = DnsFailoverManager.GetProfile(config.DnsProfileIndex);
             EmitLog($"[DNS] Активный профиль: «{profile.Name}»");
 
@@ -970,7 +1018,8 @@ namespace bksh2ray
 
         private void InspectLogLineForDnsSelfHealing(string cleanLine)
         {
-            if (_manualStopRequested || _isRecoveringDns || Volatile.Read(ref _dnsHealingInProgress) == 1)
+            if (_manualStopRequested || _isRecoveringDns || Volatile.Read(ref _dnsHealingInProgress) == 1 ||
+                Volatile.Read(ref _connectivityHealingInProgress) == 1)
                 return;
 
             // Allow tunnel & DNS sockets to settle right after startup or a recent profile switch
@@ -1114,6 +1163,7 @@ namespace bksh2ray
                 EmitLog($"[DNS-Автозащита] Переключено на «{nextProfile.Name}» ({nextProfile.ShortDescription}).");
                 AppLogger.Info($"[DNS-AutoFix] Switched to DNS profile #{nextProfile.Index}: {nextProfile.Name}");
                 StateChanged?.Invoke();
+                ScheduleConnectivityCheck("после смены DNS", 2500);
             }
             catch (Exception ex)
             {
@@ -1126,6 +1176,184 @@ namespace bksh2ray
             {
                 _isRecoveringDns = false;
                 Interlocked.Exchange(ref _dnsHealingInProgress, 0);
+            }
+        }
+
+        private static object[] BuildOutbounds(Dictionary<string, object> outboundProxy, Dictionary<string, object>? fragmentOutbound)
+        {
+            var list = new List<object>
+            {
+                outboundProxy,
+                new Dictionary<string, object> { ["protocol"] = "freedom", ["tag"] = "direct" },
+                new Dictionary<string, object> { ["protocol"] = "blackhole", ["tag"] = "block" },
+                new Dictionary<string, object> { ["protocol"] = "dns", ["tag"] = "dns-out" }
+            };
+            if (fragmentOutbound != null)
+                list.Add(fragmentOutbound);
+            return list.ToArray();
+        }
+
+        // ===================== Tunnel connectivity watchdog / Anti-DPI =====================
+
+        private void TrackTrafficForWatchdog(long currDown, long currUp, DateTime now)
+        {
+            if (currDown > _lastObservedDown) _lastDownGrowthUtc = now;
+            if (currUp > _lastObservedUp) _lastUpGrowthUtc = now;
+            _lastObservedDown = currDown;
+            _lastObservedUp = currUp;
+
+            // Uplink keeps growing but nothing comes back from the server -> handshake silently dropped (DPI)
+            bool sendingWithoutAnswer =
+                (now - _lastStartOrSwitchUtc).TotalSeconds > 15 &&
+                (now - _lastUpGrowthUtc).TotalSeconds < 10 &&
+                (now - _lastDownGrowthUtc).TotalSeconds > 20 &&
+                (now - _lastProbeUtc).TotalSeconds > 45;
+
+            if (sendingWithoutAnswer)
+            {
+                ScheduleConnectivityCheck("исходящий трафик есть, ответа от сервера нет", 0);
+            }
+        }
+
+        private void ScheduleConnectivityCheck(string reason, int delayMs)
+        {
+            if (_manualStopRequested) return;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    if (delayMs > 0) await Task.Delay(delayMs).ConfigureAwait(false);
+                    await EnsureTunnelWorksAsync(reason).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("[Connectivity] Check failed", ex);
+                }
+            });
+        }
+
+        private async Task<(bool Ok, long Ms)> ProbeTunnelAsync()
+        {
+            var urls = new[]
+            {
+                "http://www.gstatic.com/generate_204",
+                "http://cp.cloudflare.com/generate_204"
+            };
+
+            for (int round = 0; round < 2; round++)
+            {
+                foreach (var url in urls)
+                {
+                    if (_manualStopRequested) return (false, 0);
+                    var sw = Stopwatch.StartNew();
+                    try
+                    {
+                        using var handler = new System.Net.Http.HttpClientHandler
+                        {
+                            Proxy = new WebProxy($"http://127.0.0.1:{HttpPort}"),
+                            UseProxy = true
+                        };
+                        using var client = new System.Net.Http.HttpClient(handler) { Timeout = TimeSpan.FromSeconds(6) };
+                        using var resp = await client.GetAsync(url).ConfigureAwait(false);
+                        if ((int)resp.StatusCode == 204 || resp.IsSuccessStatusCode)
+                            return (true, sw.ElapsedMilliseconds);
+                    }
+                    catch { }
+                }
+            }
+            return (false, 0);
+        }
+
+        private bool RestartSeamless(AppConfig cfg)
+        {
+            lock (_startStopLock)
+            {
+                if (_manualStopRequested) return false;
+                _isRecoveringDns = true;
+                try
+                {
+                    StopProcessesLocked(notifyStateChanged: false);
+                    Thread.Sleep(250);
+                    ResetDnsWatchdogWindow();
+                    return StartInternalLocked(cfg);
+                }
+                finally
+                {
+                    _isRecoveringDns = false;
+                }
+            }
+        }
+
+        private async Task EnsureTunnelWorksAsync(string reason)
+        {
+            if (Interlocked.CompareExchange(ref _connectivityHealingInProgress, 1, 0) != 0)
+                return;
+
+            try
+            {
+                if (_manualStopRequested || Volatile.Read(ref _dnsHealingInProgress) == 1)
+                    return;
+
+                var cfg = _lastActiveConfig;
+                if (cfg == null || cfg.ActiveServerIndex < 0 || cfg.ActiveServerIndex >= cfg.Servers.Count)
+                    return;
+
+                var srv = cfg.Servers[cfg.ActiveServerIndex];
+                _lastProbeUtc = DateTime.UtcNow;
+
+                var (ok, ms) = await ProbeTunnelAsync().ConfigureAwait(false);
+                if (_manualStopRequested) return;
+                if (ok)
+                {
+                    EmitLog($"[Связь] Сервер отвечает через туннель ({ms} мс).");
+                    return;
+                }
+
+                int originalLevel = Math.Clamp(srv.AntiDpiLevel, 0, MaxAntiDpiLevel);
+                EmitLog($"[Связь] Сервер не отвечает через туннель ({reason}). Похоже, провайдер (DPI) блокирует рукопожатие — подбираю обход...");
+                AppLogger.Warn($"[Connectivity] Tunnel probe failed ({reason}), server={srv.Server}, level={originalLevel}");
+
+                // Try every other anti-DPI level starting from the next one
+                for (int step = 1; step <= MaxAntiDpiLevel; step++)
+                {
+                    if (_manualStopRequested) return;
+                    int lvl = (originalLevel + step) % (MaxAntiDpiLevel + 1);
+                    srv.AntiDpiLevel = lvl;
+
+                    string desc = lvl == 0 ? "обычный режим" : $"фрагментация TLS, уровень {lvl}";
+                    EmitLog($"[Анти-DPI] Пробую: {desc}...");
+
+                    if (!RestartSeamless(cfg))
+                        return;
+                    StateChanged?.Invoke();
+
+                    await Task.Delay(1500).ConfigureAwait(false);
+                    _lastProbeUtc = DateTime.UtcNow;
+                    var (ok2, ms2) = await ProbeTunnelAsync().ConfigureAwait(false);
+                    if (_manualStopRequested) return;
+
+                    if (ok2)
+                    {
+                        EmitLog($"[Анти-DPI] Связь восстановлена: {desc} ({ms2} мс). Настройка сохранена для сервера «{srv.Name}».");
+                        AppLogger.Info($"[Connectivity] Recovered with anti-DPI level {lvl} for {srv.Server}");
+                        try { ConfigChanged?.Invoke(); } catch { }
+                        return;
+                    }
+                }
+
+                // Nothing helped: return to the original level and explain
+                srv.AntiDpiLevel = originalLevel;
+                if (RestartSeamless(cfg))
+                    StateChanged?.Invoke();
+                _lastProbeUtc = DateTime.UtcNow;
+
+                EmitLog("[Связь] Не удалось получить ответ от сервера ни в одном режиме. TCP-порт открыт, но провайдер обрывает соединение Reality " +
+                        "(вероятно, блокировка IP хостинга или SNI). Попробуйте другой сервер/порт, либо смените SNI (dest) в 3x-ui на популярный сайт, доступный у этого провайдера.");
+                AppLogger.Warn($"[Connectivity] All anti-DPI levels failed for {srv.Server}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _connectivityHealingInProgress, 0);
             }
         }
 
@@ -1660,6 +1888,7 @@ namespace bksh2ray
                     _isRecoveringDns = false;
                     StateChanged?.Invoke();
                 }
+                ScheduleConnectivityCheck("перезапуск", 2500);
             }
         }
 
@@ -1733,6 +1962,8 @@ namespace bksh2ray
                                             currUp += val;
                                     }
                                 }
+
+                                TrackTrafficForWatchdog(currDown, currUp, now);
 
                                 double downBps = prevDown > 0 ? Math.Max(0.0, (currDown - prevDown) / dt) : 0.0;
                                 double upBps = prevUp > 0 ? Math.Max(0.0, (currUp - prevUp) / dt) : 0.0;
