@@ -195,14 +195,16 @@ namespace bksh2ray
                 ? _activeResolvedServerIp
                 : rawServerHost;
 
-            // VLESS Outbound
-            var vnextUser = new Dictionary<string, object>
+            // VLESS Outbound (flat settings required in Xray 26.12+, also supported in 26.3+)
+            var vlessSettings = new Dictionary<string, object>
             {
+                ["address"] = dialServerAddress,
+                ["port"] = vless.ServerPort,
                 ["id"] = vless.Uuid,
                 ["encryption"] = "none"
             };
             if (!string.IsNullOrEmpty(vless.Flow))
-                vnextUser["flow"] = vless.Flow;
+                vlessSettings["flow"] = vless.Flow;
 
             var networkType = string.IsNullOrEmpty(vless.Type) ? "tcp" : vless.Type.ToLowerInvariant();
             var streamSettings = new Dictionary<string, object>
@@ -312,18 +314,7 @@ namespace bksh2ray
             {
                 ["protocol"] = "vless",
                 ["tag"] = "proxy",
-                ["settings"] = new Dictionary<string, object>
-                {
-                    ["vnext"] = new[]
-                    {
-                        new Dictionary<string, object>
-                        {
-                            ["address"] = dialServerAddress,
-                            ["port"] = vless.ServerPort,
-                            ["users"] = new[] { vnextUser }
-                        }
-                    }
-                },
+                ["settings"] = vlessSettings,
                 ["streamSettings"] = streamSettings
             };
 
