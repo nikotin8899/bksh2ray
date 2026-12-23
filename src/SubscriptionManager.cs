@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -253,30 +255,98 @@ namespace bksh2ray
 
         private async Task<(bool ok, string body, string? profileTitle, long uploadBytes, long downloadBytes, long totalBytes, long expireTimestamp, string? error)> FetchSubscriptionContentAsync(string url)
         {
-            // Try with system proxy first (works when VPN is running), then direct fallback if proxy fails
-            Exception? lastEx = null;
-            foreach (bool useProxy in new[] { true, false })
+            var uri = new Uri(url);
+            int targetPort = uri.Port > 0 ? uri.Port : (uri.Scheme == Uri.UriSchemeHttps ? 443 : 80);
+
+            // Resolve fresh IP via encrypted DoH/DoT first to bypass stale Windows/ISP DNS caches & blocks
+            string? dohResolvedIp = null;
+            if (!IPAddress.TryParse(uri.Host, out _))
             {
                 try
                 {
-                    using var handler = new HttpClientHandler
+                    var probeSrv = new VlessServer { Server = uri.Host, ServerPort = targetPort };
+                    var res = await DnsFailoverManager.ResolveServerEndpointAsync(probeSrv, timeoutMs: 2800).ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(res.PrimaryIp))
                     {
-                        AllowAutoRedirect = true,
-                        UseProxy = useProxy,
-                        AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
-                        ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
-                    };
+                        dohResolvedIp = res.PrimaryIp;
+                        AppLogger.Info($"[Subscription] DoH resolved {uri.Host} -> {dohResolvedIp} ({res.ResolverSource})");
+                    }
+                }
+                catch { }
+            }
+
+            // Attempt order: 1) Fresh DoH IP direct, 2) System proxy (when VPN is active), 3) Plain direct OS DNS
+            var strategies = new List<(string Name, bool UseDohIp, bool UseProxy)>();
+            if (!string.IsNullOrEmpty(dohResolvedIp))
+                strategies.Add(("DoH-Direct", true, false));
+            strategies.Add(("SystemProxy", false, true));
+            strategies.Add(("PlainDirect", false, false));
+
+            Exception? lastEx = null;
+            string? lastHttpError = null;
+
+            foreach (var strat in strategies)
+            {
+                try
+                {
+                    using HttpMessageHandler handler = strat.UseDohIp
+                        ? new SocketsHttpHandler
+                        {
+                            AllowAutoRedirect = true,
+                            UseProxy = false,
+                            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
+                            SslOptions = new SslClientAuthenticationOptions
+                            {
+                                RemoteCertificateValidationCallback = (sender, cert, chain, errors) => true
+                            },
+                            ConnectCallback = async (ctx, ct) =>
+                            {
+                                var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+                                {
+                                    NoDelay = true
+                                };
+                                try
+                                {
+                                    if (string.Equals(ctx.DnsEndPoint.Host, uri.Host, StringComparison.OrdinalIgnoreCase) &&
+                                        IPAddress.TryParse(dohResolvedIp, out var ip))
+                                    {
+                                        await socket.ConnectAsync(ip, ctx.DnsEndPoint.Port, ct).ConfigureAwait(false);
+                                    }
+                                    else
+                                    {
+                                        await socket.ConnectAsync(ctx.DnsEndPoint, ct).ConfigureAwait(false);
+                                    }
+                                    return new NetworkStream(socket, ownsSocket: true);
+                                }
+                                catch
+                                {
+                                    socket.Dispose();
+                                    throw;
+                                }
+                            }
+                        }
+                        : new HttpClientHandler
+                        {
+                            AllowAutoRedirect = true,
+                            UseProxy = strat.UseProxy,
+                            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
+                            ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
+                        };
+
                     using var client = new HttpClient(handler)
                     {
-                        Timeout = TimeSpan.FromSeconds(18)
+                        Timeout = TimeSpan.FromSeconds(15)
                     };
-                    client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $"v2rayN/7.0 bksh2ray/{UpdateManager.CurrentAppVersion}");
+                    client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $"v2rayNG/1.9.16 v2rayN/7.0 bksh2ray/{UpdateManager.CurrentAppVersion}");
                     client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "*/*");
 
                     using var resp = await client.GetAsync(url).ConfigureAwait(false);
                     if (!resp.IsSuccessStatusCode)
                     {
-                        return (false, "", null, 0, 0, 0, 0, $"Сервер подписки вернул HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase})");
+                        lastHttpError = $"Сервер подписки вернул HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase})";
+                        AppLogger.Warn($"[Subscription] Strategy '{strat.Name}' returned HTTP {(int)resp.StatusCode} for {url}");
+                        // Try next strategy (e.g. if stale DNS hit old server returning 404, DoH/proxy may succeed)
+                        continue;
                     }
 
                     string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -323,10 +393,11 @@ namespace bksh2ray
                 catch (Exception ex)
                 {
                     lastEx = ex;
+                    AppLogger.Warn($"[Subscription] Strategy '{strat.Name}' failed for {url}: {ex.Message}");
                 }
             }
 
-            return (false, "", null, 0, 0, 0, 0, lastEx?.Message ?? "Не удалось подключиться к серверу подписки");
+            return (false, "", null, 0, 0, 0, 0, lastHttpError ?? lastEx?.Message ?? "Не удалось подключиться к серверу подписки");
         }
 
         private static void ParseUserInfoHeader(string header, out long upload, out long download, out long total, out long expire)
