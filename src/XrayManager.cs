@@ -204,10 +204,49 @@ namespace bksh2ray
             if (!string.IsNullOrEmpty(vless.Flow))
                 vnextUser["flow"] = vless.Flow;
 
+            var networkType = string.IsNullOrEmpty(vless.Type) ? "tcp" : vless.Type.ToLowerInvariant();
             var streamSettings = new Dictionary<string, object>
             {
-                ["network"] = string.IsNullOrEmpty(vless.Type) ? "tcp" : vless.Type
+                ["network"] = networkType
             };
+
+            if (networkType == "ws")
+            {
+                var ws = new Dictionary<string, object>
+                {
+                    ["path"] = string.IsNullOrEmpty(vless.Path) ? "/" : vless.Path
+                };
+                if (!string.IsNullOrEmpty(vless.Host))
+                    ws["host"] = vless.Host;
+                streamSettings["wsSettings"] = ws;
+            }
+            else if (networkType == "grpc")
+            {
+                streamSettings["grpcSettings"] = new Dictionary<string, object>
+                {
+                    ["serviceName"] = vless.ServiceName ?? ""
+                };
+            }
+            else if (networkType == "xhttp" || networkType == "splithttp")
+            {
+                var xhttp = new Dictionary<string, object>
+                {
+                    ["path"] = string.IsNullOrEmpty(vless.Path) ? "/" : vless.Path
+                };
+                if (!string.IsNullOrEmpty(vless.Host))
+                    xhttp["host"] = vless.Host;
+                streamSettings["xhttpSettings"] = xhttp;
+            }
+            else if (networkType == "httpupgrade")
+            {
+                var hu = new Dictionary<string, object>
+                {
+                    ["path"] = string.IsNullOrEmpty(vless.Path) ? "/" : vless.Path
+                };
+                if (!string.IsNullOrEmpty(vless.Host))
+                    hu["host"] = vless.Host;
+                streamSettings["httpupgradeSettings"] = hu;
+            }
 
             var sec = string.IsNullOrEmpty(vless.Security) ? "none" : vless.Security;
             int antiDpiLevel = Math.Clamp(vless.AntiDpiLevel, 0, MaxAntiDpiLevel);

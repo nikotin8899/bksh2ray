@@ -12,8 +12,12 @@
         <!-- Top Toolbar -->
         <header class="toolbar glass-panel">
             <div class="toolbar-group">
-                <button class="btn" id="btn-import-clipboard" title="Вставить vless:// из буфера обмена">
+                <button class="btn" id="btn-import-clipboard" title="Вставить vless:// или ссылку подписки (https://) из буфера обмена">
                     <span class="icon">📋</span> Вставить из буфера
+                </button>
+                <button class="btn btn-subs" id="btn-open-subs" title="Управление подписками (URL-подписки VLESS)">
+                    <span class="icon">📡</span> Подписки
+                    <span class="subs-badge hidden" id="subs-badge">0</span>
                 </button>
                 <button class="btn btn-danger-hover" id="btn-remove-server" title="Удалить выбранный сервер">
                     <span class="icon">🗑️</span> Удалить
@@ -96,7 +100,46 @@
                 127.0.0.1:10809 (SOCKS5: 10808)
             </div>
             <div class="status-item app-version-tag" id="app-version-tag" title="Версия приложения bksh2ray">
-                beta 0.1.12
+                beta 0.1.13
+            </div>
+        </div>
+    </div>
+
+    <!-- Subscriptions Modal -->
+    <div id="subs-modal" class="modal-overlay hidden">
+        <div class="modal-card subs-modal-card">
+            <div class="modal-header">
+                <span class="modal-icon">📡</span>
+                <div class="modal-title-group">
+                    <h3 class="modal-title">Подписки VLESS</h3>
+                    <div class="modal-subtitle">Добавляйте URL подписок (3x-ui, Marzban, Remnawave, V2Ray) — серверы обновляются автоматически</div>
+                </div>
+                <button class="btn-close-modal" id="btn-close-subs">✕</button>
+            </div>
+
+            <div class="subs-body">
+                <div class="add-sub-box">
+                    <input type="text" id="input-sub-url" class="input-domain" placeholder="https://example.com/sub/..." autocomplete="off">
+                    <input type="text" id="input-sub-name" class="input-domain input-sub-name" placeholder="Название (опц.)" autocomplete="off">
+                    <button class="btn btn-add-domain" id="btn-add-sub">
+                        <span>➕ Добавить</span>
+                    </button>
+                </div>
+
+                <div class="subs-toolbar">
+                    <span class="subs-count-label">Добавлено подписок: <strong id="subs-total-count">0</strong></span>
+                    <button class="btn btn-sub-refresh-all" id="btn-refresh-all-subs" disabled>
+                        <span>🔄 Обновить все</span>
+                    </button>
+                </div>
+
+                <div class="subs-list" id="subs-list">
+                    <!-- Populated dynamically -->
+                </div>
+            </div>
+
+            <div class="modal-actions">
+                <button class="btn btn-secondary" id="btn-close-subs-footer">Закрыть</button>
             </div>
         </div>
     </div>

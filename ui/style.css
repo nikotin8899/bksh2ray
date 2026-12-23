@@ -1462,3 +1462,237 @@ input:checked + .slider:before {
     box-shadow: 0 4px 12px rgba(79, 70, 229, 0.3);
 }
 
+/* Subscriptions Button & Modal */
+.btn-subs {
+    position: relative;
+}
+
+.subs-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: #2563eb;
+    color: #ffffff;
+    font-size: 0.7rem;
+    font-weight: 700;
+    margin-left: 2px;
+}
+
+.subs-badge.hidden {
+    display: none;
+}
+
+.subs-modal-card {
+    width: 660px;
+    max-width: 95vw;
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+}
+
+.subs-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 8px 0 12px 0;
+    overflow: hidden;
+}
+
+.add-sub-box {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+.add-sub-box .input-domain {
+    flex: 1;
+}
+
+.add-sub-box .input-sub-name {
+    flex: 0 0 165px;
+}
+
+.subs-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 2px;
+}
+
+.subs-count-label {
+    font-size: 0.82rem;
+    color: var(--text-muted);
+}
+
+.btn-sub-refresh-all {
+    padding: 6px 12px;
+    font-size: 0.8rem;
+    background: #eff6ff;
+    color: #1d4ed8;
+    border: 1px solid #bfdbfe;
+    border-radius: 8px;
+    cursor: pointer;
+    font-weight: 600;
+    transition: all 0.15s;
+}
+
+.btn-sub-refresh-all:hover:not(:disabled) {
+    background: #dbeafe;
+}
+
+.btn-sub-refresh-all:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.subs-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+    max-height: 46vh;
+    padding-right: 4px;
+}
+
+.sub-card {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.sub-card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.sub-card-info {
+    min-width: 0;
+    flex: 1;
+}
+
+.sub-card-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.sub-card-name {
+    font-weight: 700;
+    font-size: 0.92rem;
+    color: #0f172a;
+}
+
+.sub-card-count {
+    font-size: 0.72rem;
+    font-weight: 600;
+    background: #e0e7ff;
+    color: #3730a3;
+    padding: 2px 8px;
+    border-radius: 999px;
+}
+
+.sub-card-url {
+    font-size: 0.76rem;
+    color: #64748b;
+    font-family: 'Cascadia Code', 'Consolas', monospace;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 3px;
+}
+
+.sub-card-actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.btn-sub-action {
+    padding: 5px 10px;
+    border-radius: 7px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #1e293b;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s;
+}
+
+.btn-sub-action:hover:not(:disabled) {
+    background: #f1f5f9;
+    border-color: #94a3b8;
+}
+
+.btn-sub-action:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.btn-sub-delete {
+    color: #dc2626;
+    border-color: #fecaca;
+}
+
+.btn-sub-delete:hover:not(:disabled) {
+    background: #fef2f2;
+    border-color: #f87171;
+}
+
+.sub-card-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.75rem;
+    color: #64748b;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.sub-progress-bar {
+    height: 6px;
+    background: #e2e8f0;
+    border-radius: 999px;
+    overflow: hidden;
+}
+
+.sub-progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #3b82f6, #2563eb);
+    border-radius: 999px;
+    transition: width 0.25s ease;
+}
+
+.sub-progress-fill.warn {
+    background: linear-gradient(90deg, #f59e0b, #d97706);
+}
+
+.sub-progress-fill.danger {
+    background: linear-gradient(90deg, #ef4444, #dc2626);
+}
+
+.badge-sub-tag {
+    display: inline-block;
+    font-size: 0.68rem;
+    font-weight: 600;
+    color: #1d4ed8;
+    background: #eff6ff;
+    border: 1px solid #dbeafe;
+    border-radius: 6px;
+    padding: 1px 6px;
+    margin-left: 6px;
+    vertical-align: middle;
+}
+
+

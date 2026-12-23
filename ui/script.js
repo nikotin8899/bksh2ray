@@ -62,6 +62,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // --- State ---
     let servers = [];
+    let subscriptions = [];
     let activeIndex = -1;
     let isRunning = false;
     let currentMode = "proxy";
@@ -107,7 +108,9 @@ document.addEventListener('DOMContentLoaded', () => {
             const conf = await window.pywebview.api.get_config();
             if (conf) {
                 servers = conf.servers || [];
+                subscriptions = conf.subscriptions || [];
                 activeIndex = conf.active_server_index !== undefined ? conf.active_server_index : -1;
+                updateSubsBadge();
                 renderTable();
             }
         } catch (e) {
@@ -225,6 +228,16 @@ document.addEventListener('DOMContentLoaded', () => {
             if (e.key === 'Escape') {
                 e.preventDefault();
                 closeBypassModal();
+                return;
+            }
+            return;
+        }
+
+        const subsModalEl = document.getElementById('subs-modal');
+        if (subsModalEl && !subsModalEl.classList.contains('hidden')) {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                closeSubsModal();
                 return;
             }
             return;
@@ -627,13 +640,17 @@ document.addEventListener('DOMContentLoaded', () => {
             const tr = document.createElement('tr');
             if (idx === activeIndex) tr.classList.add('selected');
             
+            const subTag = srv.subscription_name
+                ? `<span class="badge-sub-tag" title="Из подписки">${escapeHtml(srv.subscription_name)}</span>`
+                : '';
+
             tr.innerHTML = `
                 <td>${idx + 1}</td>
                 <td><span class="badge-protocol">VLESS</span></td>
-                <td><strong>${srv.name || 'Без названия'}</strong></td>
-                <td>${srv.server}</td>
+                <td><strong>${escapeHtml(srv.name || 'Без названия')}</strong>${subTag}</td>
+                <td>${escapeHtml(srv.server || '')}</td>
                 <td>${srv.server_port}</td>
-                <td><span class="badge-sec">${srv.security || 'none'}</span></td>
+                <td><span class="badge-sec">${escapeHtml(srv.security || 'none')}</span></td>
                 <td><span class="badge-traffic" id="server-traffic-${idx}">${formatBytes(srv.total_bytes || 0)}</span></td>
             `;
             
@@ -1091,6 +1108,240 @@ document.addEventListener('DOMContentLoaded', () => {
         if (progressFill) progressFill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
         if (progressText) progressText.textContent = text;
     };
+
+    // --- Subscriptions Modal & Logic ---
+    const btnOpenSubs = document.getElementById('btn-open-subs');
+    const subsBadge = document.getElementById('subs-badge');
+    const subsModal = document.getElementById('subs-modal');
+    const btnCloseSubs = document.getElementById('btn-close-subs');
+    const btnCloseSubsFooter = document.getElementById('btn-close-subs-footer');
+    const inputSubUrl = document.getElementById('input-sub-url');
+    const inputSubName = document.getElementById('input-sub-name');
+    const btnAddSub = document.getElementById('btn-add-sub');
+    const btnRefreshAllSubs = document.getElementById('btn-refresh-all-subs');
+    const subsListEl = document.getElementById('subs-list');
+    const subsTotalCount = document.getElementById('subs-total-count');
+
+    function escapeHtml(str) {
+        return String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    function updateSubsBadge() {
+        const count = Array.isArray(subscriptions) ? subscriptions.length : 0;
+        if (subsBadge) {
+            if (count > 0) {
+                subsBadge.textContent = count;
+                subsBadge.classList.remove('hidden');
+            } else {
+                subsBadge.classList.add('hidden');
+            }
+        }
+        if (subsTotalCount) subsTotalCount.textContent = count;
+        if (btnRefreshAllSubs) btnRefreshAllSubs.disabled = count === 0;
+    }
+
+    function openSubsModal() {
+        if (!subsModal) return;
+        subsModal.classList.remove('hidden');
+        renderSubscriptions();
+        if (inputSubUrl) setTimeout(() => inputSubUrl.focus(), 50);
+    }
+
+    function closeSubsModal() {
+        if (subsModal) subsModal.classList.add('hidden');
+    }
+
+    btnOpenSubs?.addEventListener('click', openSubsModal);
+    btnCloseSubs?.addEventListener('click', closeSubsModal);
+    btnCloseSubsFooter?.addEventListener('click', closeSubsModal);
+    subsModal?.addEventListener('click', (e) => {
+        if (e.target === subsModal) closeSubsModal();
+    });
+
+    function formatExpireDate(unixSec) {
+        if (!unixSec || unixSec <= 0) return '';
+        const d = new Date(unixSec * 1000);
+        if (isNaN(d.getTime())) return '';
+        const dd = String(d.getDate()).padStart(2, '0');
+        const mm = String(d.getMonth() + 1).padStart(2, '0');
+        const yyyy = d.getFullYear();
+        return `до ${dd}.${mm}.${yyyy}`;
+    }
+
+    function renderSubscriptions() {
+        updateSubsBadge();
+        if (!subsListEl) return;
+        subsListEl.innerHTML = '';
+
+        if (!subscriptions || subscriptions.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'custom-empty-hint';
+            empty.textContent = 'Подписок пока нет. Вставьте URL подписки (https://...) выше или нажмите «Вставить из буфера» в главном окне.';
+            subsListEl.appendChild(empty);
+            return;
+        }
+
+        subscriptions.forEach((sub) => {
+            const card = document.createElement('div');
+            card.className = 'sub-card';
+
+            const used = (sub.upload_bytes || 0) + (sub.download_bytes || 0);
+            const total = sub.total_bytes || 0;
+            const expireStr = formatExpireDate(sub.expire_timestamp);
+
+            let usageHtml = '';
+            let metaLeft = sub.updated_at ? `Обновлено: ${escapeHtml(sub.updated_at)}` : '';
+            let metaRight = '';
+
+            if (total > 0) {
+                const pct = Math.min(100, Math.round((used / total) * 100));
+                const fillCls = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : '';
+                metaRight = `${formatBytes(used)} / ${formatBytes(total)}${expireStr ? ' • ' + expireStr : ''}`;
+                usageHtml = `
+                    <div class="sub-progress-bar">
+                        <div class="sub-progress-fill ${fillCls}" style="width: ${pct}%"></div>
+                    </div>
+                `;
+            } else if (used > 0 || expireStr) {
+                const parts = [];
+                if (used > 0) parts.push(`Использовано: ${formatBytes(used)}`);
+                if (expireStr) parts.push(expireStr);
+                metaRight = parts.join(' • ');
+            }
+
+            card.innerHTML = `
+                <div class="sub-card-top">
+                    <div class="sub-card-info">
+                        <div class="sub-card-title-row">
+                            <span class="sub-card-name">${escapeHtml(sub.name || 'Подписка')}</span>
+                            <span class="sub-card-count">${sub.server_count || 0} серв.</span>
+                        </div>
+                        <div class="sub-card-url" title="${escapeHtml(sub.url)}">${escapeHtml(sub.url)}</div>
+                    </div>
+                    <div class="sub-card-actions">
+                        <button class="btn-sub-action btn-sub-refresh" title="Обновить серверы из подписки">🔄 Обновить</button>
+                        <button class="btn-sub-action btn-sub-delete" title="Удалить подписку и её серверы">🗑️</button>
+                    </div>
+                </div>
+                ${usageHtml}
+                <div class="sub-card-meta">
+                    <span>${metaLeft}</span>
+                    <span>${metaRight}</span>
+                </div>
+            `;
+
+            const btnRef = card.querySelector('.btn-sub-refresh');
+            const btnDel = card.querySelector('.btn-sub-delete');
+
+            btnRef?.addEventListener('click', async () => {
+                btnRef.disabled = true;
+                btnRef.textContent = '⏳ ...';
+                try {
+                    const res = await window.pywebview.api.refresh_subscription(sub.id);
+                    if (res && res.success) {
+                        showToast(res.message || 'Подписка обновлена');
+                        await loadConfig();
+                        renderSubscriptions();
+                    } else {
+                        showToast('Ошибка: ' + (res?.error || 'Не удалось обновить'));
+                    }
+                } catch (err) {
+                    showToast('Ошибка обновления: ' + err);
+                } finally {
+                    btnRef.disabled = false;
+                    btnRef.textContent = '🔄 Обновить';
+                }
+            });
+
+            btnDel?.addEventListener('click', () => {
+                showConfirmModal(`Удалить подписку «${sub.name}» и все её серверы (${sub.server_count || 0})?`, async () => {
+                    const res = await window.pywebview.api.remove_subscription(sub.id);
+                    if (res && res.success) {
+                        showToast(res.message || 'Подписка удалена');
+                        await loadConfig();
+                        renderSubscriptions();
+                        if (isRunning) await updateConnectionState();
+                    } else {
+                        showToast('Ошибка: ' + (res?.error || 'Не удалось удалить'));
+                    }
+                });
+            });
+
+            subsListEl.appendChild(card);
+        });
+    }
+
+    async function handleAddSubscription() {
+        if (!inputSubUrl) return;
+        const url = inputSubUrl.value.trim();
+        const name = inputSubName ? inputSubName.value.trim() : '';
+        if (!url) {
+            showToast('Введите ссылку подписки (https://...)');
+            inputSubUrl.focus();
+            return;
+        }
+        if (btnAddSub) {
+            btnAddSub.disabled = true;
+            btnAddSub.innerHTML = '<span>⏳ Загрузка...</span>';
+        }
+        try {
+            const res = await window.pywebview.api.add_subscription(url, name);
+            if (res && res.success) {
+                showToast(res.message || 'Подписка добавлена!');
+                inputSubUrl.value = '';
+                if (inputSubName) inputSubName.value = '';
+                await loadConfig();
+                renderSubscriptions();
+            } else {
+                showToast('Ошибка: ' + (res?.error || 'Не удалось загрузить подписку'));
+            }
+        } catch (err) {
+            showToast('Ошибка загрузки подписки: ' + err);
+        } finally {
+            if (btnAddSub) {
+                btnAddSub.disabled = false;
+                btnAddSub.innerHTML = '<span>➕ Добавить</span>';
+            }
+        }
+    }
+
+    btnAddSub?.addEventListener('click', handleAddSubscription);
+    inputSubUrl?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            handleAddSubscription();
+        }
+    });
+    inputSubName?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            handleAddSubscription();
+        }
+    });
+
+    btnRefreshAllSubs?.addEventListener('click', async () => {
+        btnRefreshAllSubs.disabled = true;
+        btnRefreshAllSubs.innerHTML = '<span>⏳ Обновление...</span>';
+        try {
+            const res = await window.pywebview.api.refresh_all_subscriptions();
+            await loadConfig();
+            renderSubscriptions();
+            if (res && res.errors && res.errors.length > 0) {
+                showToast(`Обновлено: ${res.updated}, ошибок: ${res.errors.length}`);
+            } else if (res) {
+                showToast(`Все подписки обновлены (${res.total_servers} серв.)`);
+            }
+        } catch (err) {
+            showToast('Ошибка обновления подписок: ' + err);
+        } finally {
+            btnRefreshAllSubs.innerHTML = '<span>🔄 Обновить все</span>';
+            updateSubsBadge();
+        }
+    });
 
     window.loadConfig = loadConfig;
     window.startApp = async () => {

@@ -20,6 +20,7 @@ namespace bksh2ray
     {
         private readonly string _appDir;
         private readonly ConfigManager _configMgr;
+        private readonly SubscriptionManager _subMgr;
         private readonly XrayManager _xrayMgr;
         private readonly UpdateManager _updateMgr;
 
@@ -79,7 +80,12 @@ namespace bksh2ray
                             restart_app: () => callNative('restart_app'),
                             edit_server: (idx, data) => callNative('edit_server', idx, data),
                             set_mode: (mode) => callNative('set_mode', mode),
-                            get_mode: () => callNative('get_mode')
+                            get_mode: () => callNative('get_mode'),
+                            get_subscriptions: () => callNative('get_subscriptions'),
+                            add_subscription: (url, name) => callNative('add_subscription', url, name),
+                            refresh_subscription: (id) => callNative('refresh_subscription', id),
+                            refresh_all_subscriptions: () => callNative('refresh_all_subscriptions'),
+                            remove_subscription: (id) => callNative('remove_subscription', id)
                         }
                     };
 
@@ -90,6 +96,7 @@ namespace bksh2ray
         {
             _appDir = AppDomain.CurrentDomain.BaseDirectory;
             _configMgr = new ConfigManager(_appDir);
+            _subMgr = new SubscriptionManager(_configMgr);
             _xrayMgr = new XrayManager(_appDir);
             _updateMgr = new UpdateManager(_appDir, _xrayMgr, _configMgr);
 
@@ -882,33 +889,143 @@ namespace bksh2ray
                             break;
                         }
 
-                        string targetLink = "";
+                        var vlessLinks = new List<string>();
+                        string subUrlCandidate = "";
                         foreach (var line in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                         {
                             var clean = line.Trim().Trim('"', '\'', '`', '<', '>');
                             if (clean.StartsWith("vless://", StringComparison.OrdinalIgnoreCase))
                             {
-                                targetLink = clean;
-                                break;
+                                vlessLinks.Add(clean);
+                            }
+                            else if (string.IsNullOrEmpty(subUrlCandidate) &&
+                                     (clean.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                                      clean.StartsWith("http://", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                subUrlCandidate = clean;
                             }
                         }
 
-                        if (string.IsNullOrEmpty(targetLink) && text.Contains("vless://", StringComparison.OrdinalIgnoreCase))
+                        if (vlessLinks.Count == 0 && text.Contains("vless://", StringComparison.OrdinalIgnoreCase))
                         {
                             int idx = text.IndexOf("vless://", StringComparison.OrdinalIgnoreCase);
-                            targetLink = text.Substring(idx).Split(new[] { ' ', '\r', '\n', '\t' }, StringSplitOptions.RemoveEmptyEntries)[0].Trim('"', '\'', '`', '<', '>');
+                            var extracted = text.Substring(idx).Split(new[] { ' ', '\r', '\n', '\t' }, StringSplitOptions.RemoveEmptyEntries)[0].Trim('"', '\'', '`', '<', '>');
+                            if (!string.IsNullOrEmpty(extracted)) vlessLinks.Add(extracted);
                         }
 
-                        if (!string.IsNullOrEmpty(targetLink))
+                        if (vlessLinks.Count == 1)
                         {
-                            var (ok, msg, err) = _configMgr.ImportVless(targetLink);
+                            var (ok, msg, err) = _configMgr.ImportVless(vlessLinks[0]);
                             if (ok) result = new { success = true, message = msg };
                             else result = new { success = false, error = err };
+                        }
+                        else if (vlessLinks.Count > 1)
+                        {
+                            int added = 0;
+                            foreach (var lnk in vlessLinks)
+                            {
+                                var (ok, _, _) = _configMgr.ImportVless(lnk);
+                                if (ok) added++;
+                            }
+                            if (added > 0) result = new { success = true, message = $"Добавлено серверов из буфера: {added}" };
+                            else result = new { success = false, error = "Не удалось разобрать ссылки vless:// из буфера" };
+                        }
+                        else if (!string.IsNullOrEmpty(subUrlCandidate))
+                        {
+                            var subRes = await _subMgr.AddOrUpdateSubscriptionAsync(subUrlCandidate);
+                            if (subRes.success)
+                            {
+                                if (_xrayMgr.IsRunning && subRes.activeServerAffected)
+                                    await Task.Run(() => _xrayMgr.RestartIfRunning(_configMgr.Config));
+                                result = new { success = true, message = subRes.message, is_subscription = true };
+                            }
+                            else
+                            {
+                                result = new { success = false, error = subRes.error };
+                            }
                         }
                         else
                         {
                             string snippet = text.Length > 35 ? text.Substring(0, 35) + "..." : text;
-                            result = new { success = false, error = $"В буфере не найдена ссылка vless:// (текст: \"{snippet}\")" };
+                            result = new { success = false, error = $"В буфере не найдена ссылка vless:// или URL подписки (текст: \"{snippet}\")" };
+                        }
+                        break;
+
+                    case "get_subscriptions":
+                        result = new { success = true, subscriptions = _configMgr.Config.Subscriptions };
+                        break;
+
+                    case "add_subscription":
+                        var addSubUrl = root.GetProperty("args")[0].GetString() ?? "";
+                        var addSubName = root.GetProperty("args").GetArrayLength() > 1
+                            ? (root.GetProperty("args")[1].GetString() ?? "")
+                            : "";
+                        var addRes = await _subMgr.AddOrUpdateSubscriptionAsync(addSubUrl, string.IsNullOrWhiteSpace(addSubName) ? null : addSubName);
+                        if (addRes.success)
+                        {
+                            if (_xrayMgr.IsRunning && addRes.activeServerAffected)
+                                await Task.Run(() => _xrayMgr.RestartIfRunning(_configMgr.Config));
+                            result = new { success = true, message = addRes.message, subscription = addRes.subscription };
+                        }
+                        else
+                        {
+                            result = new { success = false, error = addRes.error };
+                        }
+                        break;
+
+                    case "refresh_subscription":
+                        var refSubId = root.GetProperty("args")[0].GetString() ?? "";
+                        var targetSub = _configMgr.Config.Subscriptions.Find(s => s.Id == refSubId);
+                        if (targetSub == null)
+                        {
+                            result = new { success = false, error = "Подписка не найдена" };
+                        }
+                        else
+                        {
+                            var refRes = await _subMgr.AddOrUpdateSubscriptionAsync(targetSub.Url, targetSub.Name, targetSub.Id);
+                            if (refRes.success)
+                            {
+                                if (_xrayMgr.IsRunning && refRes.activeServerAffected)
+                                    await Task.Run(() => _xrayMgr.RestartIfRunning(_configMgr.Config));
+                                result = new { success = true, message = refRes.message, subscription = refRes.subscription };
+                            }
+                            else
+                            {
+                                result = new { success = false, error = refRes.error };
+                            }
+                        }
+                        break;
+
+                    case "refresh_all_subscriptions":
+                        var allSubRes = await _subMgr.RefreshAllSubscriptionsAsync();
+                        if (_xrayMgr.IsRunning && allSubRes.activeServerAffected)
+                            await Task.Run(() => _xrayMgr.RestartIfRunning(_configMgr.Config));
+                        result = new
+                        {
+                            success = allSubRes.success,
+                            updated = allSubRes.updatedCount,
+                            total_servers = allSubRes.totalServers,
+                            errors = allSubRes.errors
+                        };
+                        break;
+
+                    case "remove_subscription":
+                        var delSubId = root.GetProperty("args")[0].GetString() ?? "";
+                        var delRes = _subMgr.RemoveSubscription(delSubId);
+                        if (delRes.success)
+                        {
+                            if (_xrayMgr.IsRunning && delRes.activeServerRemoved)
+                            {
+                                if (_configMgr.Config.Servers.Count > 0)
+                                    await Task.Run(() => _xrayMgr.RestartIfRunning(_configMgr.Config));
+                                else
+                                    await Task.Run(() => _xrayMgr.Stop());
+                            }
+                            result = new { success = true, message = delRes.message };
+                        }
+                        else
+                        {
+                            result = new { success = false, error = delRes.error };
                         }
                         break;
 
